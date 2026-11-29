@@ -250,12 +250,28 @@ export interface AppData {
   seekAfterLoad: number
   /** `seekAfterLoad` 是为哪一首歌设的，防止跨歌曲误用 */
   seekAfterLoadFor: string
+  /**
+   * 长按快进 / 快退时的**预览落点**（`null` = 不在预览）
+   *
+   * 长按期间视频不动（每 100ms 真 seek 一次会让 dash 反复取分片），
+   * 但界面上的时间与进度条要跟着走 —— 它们读 `currentTime`，
+   * 所以预览时由这里接管 `currentTime`，`timeupdate` 暂停回写。
+   */
+  _seekPreview: number | null
   /** 是否正在缓冲（换源 / 拖动后 MSE 重新拉流的那段） */
   buffering: boolean
   /** 缓冲百分比（0-100，朝「够播」推进） */
   bufferPercent: number
   /** 播放位置之后已缓冲的秒数 */
   bufferSeconds: number
+  /**
+   * 已加载（可以直接跳过去、不用等）的区间，单位秒
+   *
+   * 就是 `<video>.buffered` 的镜像。**它可能有多段** —— 往前后各拖一次，
+   * 中间就会留空洞，进度条上必须如实画出来（只画一整条「到底了没」是不对的）。
+   * 由 `syncBufferState` 在 `progress` / `seeked` 事件里刷新。
+   */
+  bufferedRanges: { start: number; end: number }[]
   /** 缓冲百分比的定时刷新句柄 */
   _bufferTimer: ReturnType<typeof setInterval> | null
   /** 上次上报「播到第几秒」的时间戳（节流用，1 秒一次） */
@@ -322,6 +338,8 @@ export interface AppData {
   _stallRecoveries: number
   /** 播放停滞看门狗：单曲歌单反复停滞时放弃这条流，不再周期性告警 */
   _stallGivenUp: boolean
+  /** 本地文件停滞：已经原地重载过一次（重载还卡就说明真读不动，不再重试） */
+  _localStallReloaded: boolean
   /**
    * 「所有源都卡住」那条常驻通知当前是否还开着
    *
@@ -414,6 +432,8 @@ export interface VideoElement {
   readonly readyState: number
   readonly paused: boolean
   readonly seeking: boolean
+  /** 播放错误（null = 没有）；`code` 2=NETWORK（读不下去） 3=DECODE 4=SRC_NOT_SUPPORTED */
+  readonly error: { code: number } | null
   volume: number
   muted: boolean
   currentTime: number

@@ -324,8 +324,15 @@ export const systemActions: ThisType<SystemContext> = {
       ['pause', () => { if (!this.playbackStore.paused) this.playbackStore.playControl(); }],
       ['nexttrack', () => this.playbackStore.next()],
       ['previoustrack', () => this.playbackStore.prev()],
-      ['seekbackward', () => this.playbackStore.changeTime(Math.max(0, this.playbackStore.currentTime - 10))],
-      ['seekforward', () => this.playbackStore.changeTime(Math.min(this.playbackStore.duration || 0, this.playbackStore.currentTime + 10))],
+      /**
+       * 媒体键的快退 / 快进：走 `seekBy`
+       *
+       * 以前是 `changeTime(currentTime ± 10)` —— `currentTime` 只在 `timeupdate`
+       * （约 4Hz）里更新，连按几下算出来的都是同一个目标，实际只跳了一次。
+       * `seekBy` 以 `<video>` 的实时位置为基准，连按才会真的累加。
+       */
+      ['seekbackward', () => this.playbackStore.seekBy(-10)],
+      ['seekforward', () => this.playbackStore.seekBy(10)],
     ];
     for (const [action, handler] of handlers) {
       try {

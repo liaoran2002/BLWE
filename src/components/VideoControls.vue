@@ -105,6 +105,16 @@
         @pointercancel="onPointerUp"
         @lostpointercapture="onPointerUp"
       >
+        <!--
+          已加载区间（暗一点的那层）
+          跳到这里不用等数据，所以也不会转圈。可能是多段 —— 前后各拖一次中间就有空洞。
+        -->
+        <div
+          v-for="(bar, i) in bufferedBars"
+          :key="i"
+          class="bufferBar"
+          :style="{ left: bar.left + '%', width: bar.width + '%' }"
+        ></div>
         <div
           class="progressBar"
           :style="{ width: progress * 100 + '%' }"
@@ -559,6 +569,33 @@ export default defineComponent({
         (this.duration || 1);
       return Math.min(1, Math.max(0, Number.isFinite(raw) ? raw : 0));
     },
+    /**
+     * 「已加载」区间换算成百分比
+     *
+     * `buffered` 天然可能是**多段**（往前拖一次、往后拖一次，中间就留空洞），
+     * 所以这里返回数组、逐段画，而不是只画一条「到哪为止」。
+     * `duration` 没就绪时返回空数组 —— 那时候算出来的百分比全是 Infinity。
+     */
+    bufferedBars(): { left: number; width: number }[] {
+      const d = this.duration;
+      if (!d || !Number.isFinite(d) || d <= 0) return [];
+      /**
+       * 本地文件：整条都算「已加载」
+       *
+       * 它不走网络，任何位置都是「读盘几毫秒」的事，压根没有「下载了多少」这个概念。
+       * 照真实 `buffered` 画会留下一段段空洞 —— 那是解码器缓冲区按需取数据的结果，
+       * 不代表「跳过去要等」，画出来只会让人以为那里缺东西。
+       */
+      if (this.playback.currentBvidIsLocal) return [{ left: 0, width: 100 }];
+      const bars: { left: number; width: number }[] = [];
+      for (const r of this.playback.bufferedRanges) {
+        const left = Math.max(0, Math.min(100, (r.start / d) * 100));
+        const right = Math.max(0, Math.min(100, (r.end / d) * 100));
+        if (right - left <= 0) continue;
+        bars.push({ left, width: right - left });
+      }
+      return bars;
+    },
   },
   watch: {
     /** 换封面就把失败标记清掉，给新地址一次机会 */
@@ -748,6 +785,19 @@ export default defineComponent({
   position: relative;
   touch-action: none;
   cursor: pointer;
+}
+/**
+ * 已加载区间：比轨道亮、比已播放暗
+ *
+ * 位置由 `syncBufferState` 从 `<video>.buffered` 同步过来，是真实缓冲范围，
+ * 不是「下载百分比」的估算 —— 所以它和「跳过去要不要等」是一回事。
+ */
+.bufferBar {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  background-color: rgba(var(--text-rgb), 0.5);
+  pointer-events: none;
 }
 .progressBar {
   height: 100%;

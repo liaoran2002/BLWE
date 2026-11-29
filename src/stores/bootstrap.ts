@@ -373,6 +373,12 @@ export const boot = {
     // document.addEventListener('mouseup', boot.onTrayMenuGuard, true);
     // document.addEventListener('click', boot.onTrayMenuGuard, true);
     document.addEventListener('keydown', windowStore.handleKeydown);
+    document.addEventListener('keyup', windowStore.handleKeyup);
+    /**
+     * 长按快进时按 Alt+Tab 切走 / 点别的窗口 -> `keyup` 不会再来，
+     * 定时器会一直跳下去。失焦时兜一次底。
+     */
+    window.addEventListener('blur', windowStore.stopSeekHold);
     document.addEventListener('mousemove', windowStore.onDocMouseMove);
     document.addEventListener('mouseup', windowStore.onDocMouseUp);
     // 关闭窗口前记录一次播放信息（用户要求「关闭时」也记录）
@@ -518,6 +524,9 @@ export const boot = {
     document.removeEventListener('dragleave', drop.onDocDragLeave);
     document.removeEventListener('drop', drop.onDocDrop);
     document.removeEventListener('keydown', windowStore.handleKeydown);
+    document.removeEventListener('keyup', windowStore.handleKeyup);
+    window.removeEventListener('blur', windowStore.stopSeekHold);
+    windowStore.stopSeekHold();
     document.removeEventListener('mousemove', windowStore.onDocMouseMove);
     document.removeEventListener('mouseup', windowStore.onDocMouseUp);
     window.removeEventListener('beforeunload', boot.onBeforeUnload);

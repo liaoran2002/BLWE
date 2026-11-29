@@ -34,7 +34,7 @@ import { useWindowStore } from './window';
 /** ===== state ===== */
 export interface PlaybackState extends Pick<
   AppData,
-  'engine' | 'videoPic' | 'videoQuality' | 'videoQualityDesc' | 'videoQualityPixels' | 'audioQuality' | 'audioQualityDesc' | 'qualityOptions' | 'selectedQn' | 'selectedAudioId' | 'videoUrl' | 'dashSource' | 'currentBvid' | 'currentVolume' | 'currentTime' | 'duration' | 'isMuted' | 'paused' | 'lastNonZeroVolume' | '_videoErrorCount' | 'currentBvidIsLocal' | '_missingPrompted' | 'seekAfterLoad' | 'seekAfterLoadFor' | 'buffering' | 'bufferPercent' | 'bufferSeconds' | '_bufferTimer' | '_endWatchTimer' | '_bufferOverlayTimer' | '_warm' | '_warmed' | '_warming' | '_warmTries' | '_warmFailed' | '_warmRetryAt' | '_warmEl' | '_warmSession' | '_warmTimer' | '_lastProgressAt' | '_progressPos' | '_endStallHandled' | '_stallSince' | '_stallRecoveries' | '_stallGivenUp' | '_stallNoticeOpen' | '_stallUrlIndex' | '_stallQualityDrops'
+  'engine' | 'videoPic' | 'videoQuality' | 'videoQualityDesc' | 'videoQualityPixels' | 'audioQuality' | 'audioQualityDesc' | 'qualityOptions' | 'selectedQn' | 'selectedAudioId' | 'videoUrl' | 'dashSource' | 'currentBvid' | 'currentVolume' | 'currentTime' | 'duration' | 'isMuted' | 'paused' | 'lastNonZeroVolume' | '_videoErrorCount' | 'currentBvidIsLocal' | '_missingPrompted' | 'seekAfterLoad' | 'seekAfterLoadFor' | '_seekPreview' | 'buffering' | 'bufferPercent' | 'bufferSeconds' | 'bufferedRanges' | '_bufferTimer' | '_endWatchTimer' | '_bufferOverlayTimer' | '_warm' | '_warmed' | '_warming' | '_warmTries' | '_warmFailed' | '_warmRetryAt' | '_warmEl' | '_warmSession' | '_warmTimer' | '_lastProgressAt' | '_progressPos' | '_endStallHandled' | '_stallSince' | '_stallRecoveries' | '_stallGivenUp' | '_localStallReloaded' | '_stallNoticeOpen' | '_stallUrlIndex' | '_stallQualityDrops'
 > {
   /** `<video>` 元素（markRaw 持有，DOM 节点绝不能进响应式系统） */
   _videoHolder: { el: VideoElement | null };
@@ -135,6 +135,9 @@ export const playbackState = (): PlaybackState => ({
    */
   seekAfterLoadFor: '',
 
+  /** 长按快进的预览落点（`null` = 没在预览），见 `AppData._seekPreview` */
+  _seekPreview: null,
+
   /** 是否正在缓冲（切换清晰度 / 切歌时 MSE 重新拉流的那段） */
   buffering: false,
 
@@ -143,6 +146,9 @@ export const playbackState = (): PlaybackState => ({
 
   /** 播放位置之后已缓冲的秒数 */
   bufferSeconds: 0,
+
+  /** 已加载的区间（进度条上那条暗一点的「已缓存」），见 `AppData.bufferedRanges` */
+  bufferedRanges: [] as { start: number; end: number }[],
 
   /** 缓冲百分比的定时刷新句柄（只在缓冲期间跑） */
   _bufferTimer: null as ReturnType<typeof setInterval> | null,
@@ -209,6 +215,14 @@ export const playbackState = (): PlaybackState => ({
 
   /** 单曲歌单下反复停滞：已放弃这条流，不再周期性告警 */
   _stallGivenUp: false,
+
+  /**
+   * 本地文件这次停滞**已经原地重载过一次**
+   *
+   * 本地文件没有备用源可换，恢复手段只有"重新打开这个文件"。给一次机会就够了：
+   * 重载后还卡，说明是真读不动，得说实话而不是无限重试。换条时复位。
+   */
+  _localStallReloaded: false,
 
   /**
    * 「所有源都卡住」那条**常驻**通知当前是不是还开着
@@ -312,16 +326,26 @@ export interface PlaybackActions {
   videoControl(event: VideoControlAction): void;
   playControl(): void;
   changeTime(time: number): void;
+  /** 相对跳转（长按快进 / 快退、媒体键），返回实际落点 */
+  seekBy(delta: number): number;
+  /** 长按预览：界面上的时间与进度条推到 target，但**不动视频** */
+  previewSeek(target: number): void;
+  /** 松手：真正跳到预览落点（没有预览就什么都不做） */
+  commitSeekPreview(): void;
+  /** 放弃预览：界面拉回真实播放位置 */
+  cancelSeekPreview(): void;
   changeVolume(volume: number): void;
   toggleMute(): void;
   formatTime(s: number): string;
-  onVideoBuffering(): void;
+  onVideoBuffering(ev?: string): void;
   onVideoPlaying(): void;
   lastBufferedEnd(): number;
   checkEndOfStream(): void;
   startEndWatch(): void;
   checkPlaybackStall(): void;
   recoverFromStall(): void;
+  /** 本地文件的停滞处理：不换源、不降清晰度、不暂停、不提网络 */
+  recoverLocalStall(): void;
   switchDashUrl(videoUrl: string): void;
   currentQualityLabel(): string;
   nextLowerQuality(): { id: number; label: string } | null;
@@ -456,6 +480,70 @@ export const playbackActions: ThisType<PlaybackContext> = {
       this.paused = false;
     }
     v.currentTime = time;
+    /**
+     * 立刻写回界面状态，别等 `timeupdate`
+     *
+     * `timeupdate` 大约 4Hz，而长按快进是 100ms 一次 —— 等它回写的话，
+     * 界面上那个时间会比手指慢半秒，连按看着像「没动」。
+     * 真实值后面还会被 `videoUpDate` 校正，这里只是先把反馈跟上。
+     *
+     * 它同时是下一次长按的起算基准：seek 途中 `<video>` 的 `currentTime`
+     * 会短暂不可靠，`seekStep` 读的就是这个值。
+     */
+    this.currentTime = time;
+  },
+
+  /**
+   * 相对当前位置跳 `delta` 秒（负数是往回）
+   *
+   * ⚠️ 基准取 `<video>` 的**实时** `currentTime`，不是 store 里的 `currentTime`：
+   * 后者只在 `timeupdate` 里更新（约 4Hz），长按 100ms 连跳时，两次 timeupdate
+   * 之间算出来的目标都是同一个 —— 现象就是「长按着，时间一直停在同一个数上」。
+   *
+   * 这也是媒体键（快退 / 快进）那条路以前的老毛病：连按几下只跳一次。
+   *
+   * @returns 实际跳到的位置（已夹到 0 ~ duration），调用方直接拿去显示
+   */
+  seekBy(delta: number): number {
+    const v = this.videoEl();
+    const base = v && Number.isFinite(v.currentTime) ? v.currentTime : this.currentTime;
+    const total = this.duration || (v && Number.isFinite(v.duration) ? v.duration : 0);
+    const target = Math.max(0, total > 0 ? Math.min(total, base + delta) : base + delta);
+    if (!v) {
+      this.currentTime = target;
+      return target;
+    }
+    this.changeTime(target);
+    return target;
+  },
+
+  /**
+   * 长按快进的预览：**只动界面，不动视频**
+   *
+   * 进度条和时间都读 `currentTime`，所以这里直接写它；`videoUpDate` 看到
+   * `_seekPreview` 非空就暂停回写，否则 `timeupdate`（约 4Hz）会把进度条
+   * 拽回真实位置 —— 表现就是「按住时进度条不动」。
+   */
+  previewSeek(target: number): void {
+    this._seekPreview = target;
+    this.currentTime = target;
+  },
+
+  commitSeekPreview(): void {
+    const target = this._seekPreview;
+    this._seekPreview = null;
+    if (target === null) return;
+    this.changeTime(target);
+  },
+
+  /**
+   * 放弃预览：**只清标记**，位置交给下一次 `timeupdate` 自己校正
+   *
+   * 这里刻意不拿 `el.currentTime` 回写 —— seek 途中它可能是中间态（甚至 0），
+   * 写进去会污染界面，还会被长按当成起算基准。
+   */
+  cancelSeekPreview(): void {
+    this._seekPreview = null;
   },
 
   changeVolume(volume: number): void {
@@ -512,7 +600,33 @@ export const playbackActions: ThisType<PlaybackContext> = {
    * 不用 `readyState` 主动显示 —— 否则正常播放时也会闪一下。
    * 隐藏则由「够播了」来判定（见 syncBufferState）。
    */
-  onVideoBuffering(): void {
+  onVideoBuffering(ev?: string): void {
+    /**
+     * 本地文件**任何**缓冲信号都不亮圈
+     *
+     * 读盘是毫秒级：`seeking` 只是拖动时的必然事件，`waiting` 也往往只是
+     * 「硬解 seek 之后重建解码管线」的一瞬。亮圈反而让它看起来像卡住了。
+     *
+     * 故障识别不靠这个圈 —— 文件没了 / 解不出 / 读取失败都走 `error` 事件
+     * （见 `videoError`），卡住不动由停滞看门狗兜底（见 `recoverLocalStall`）。
+     */
+    if (this.currentBvidIsLocal) return;
+    /**
+     * 网络流：落点已经在缓冲区内就说明不用等
+     *
+     * `seeking` 只说明「位置变了」，不代表「要等数据」。目标点落在 `buffered`
+     * 里，解码器直接跳过去就行，这时候亮圈是纯噪音（拖一下闪一下）。
+     * 留 0.3 秒余量：贴着缓冲末尾跳过去必然还要等一点，那种该亮。
+     */
+    if (ev === 'seeking') {
+      const el = this.videoEl();
+      if (el) {
+        const t = el.currentTime;
+        for (let i = 0; i < el.buffered.length; i += 1) {
+          if (t >= el.buffered.start(i) && t <= el.buffered.end(i) - 0.3) return;
+        }
+      }
+    }
     this.buffering = true;
     this.syncBufferState();
     this.startBufferTicker();
@@ -712,7 +826,73 @@ export const playbackActions: ThisType<PlaybackContext> = {
    * 用户明确要求：关的时候换完备用源还卡就**直接降 durl**（不是一级级降下来）。
    * 因为"不自动降"意味着用户想保住当前清晰度，那就别拿一串中间档位烦他。
    */
+  /**
+   * 本地文件卡住之后的处理（**和网络流完全分开**）
+   *
+   * 网络那套想的是「换一条能走的流」：备用源 → 降清晰度 → 降 durl。
+   * 本地文件只有一个文件、一条路径，这三步一步都做不了 —— 原样落到第 ④ 步
+   * 就是「暂停 + 提示检查网络」，对本地文件纯属误导。
+   *
+   * 所以这里：
+   *  - **不暂停**：暂停等于认定播不了，而读盘抖一下很常见
+   *  - **不提网络**：「检查网络」跟本地文件没关系
+   *  - 第一次：原地重载（重新打开文件，再 seek 回原处）—— 句柄失效、读盘抖动都靠它恢复
+   *  - 第二次：说实话，这一段读不出来，停在这儿等用户处理
+   */
+  recoverLocalStall(): void {
+    const v = this.videoEl();
+    if (!v) return;
+
+    if (this._localStallReloaded) {
+      /**
+       * 已经重载过一次还卡：别再来第三遍
+       *
+       * `_stallGivenUp` 一置，看门狗就不再周期性告警 —— 否则每 8 秒弹一条
+       * 一模一样的错误，比不提示更烦。换条时它会复位（见 `onEngineSwitch`）。
+       */
+      this._stallGivenUp = true;
+      ElMessage.error('这个文件这一段读不出来，可能是文件损坏，或所在磁盘读不动');
+      return;
+    }
+
+    this._localStallReloaded = true;
+    ElMessage.warning('这一段读取有点慢，正在重新读取文件…');
+
+    /**
+     * 记住位置：重设 `src` 会把播放位置清零
+     *
+     * 交给 `seekAfterLoad` 走现成那条路 —— `onVideoLoaded` 里会用当前 key
+     * 校验它是不是为这一条设的，所以换条后不会串到新的一条上。
+     */
+    const at = v.currentTime;
+    if (Number.isFinite(at) && at > 0) {
+      this.seekAfterLoad = at;
+      this.seekAfterLoadFor = this.queueStore.currentKey;
+    }
+    /**
+     * 重载必须**重新设 src**：只 `load()` 在部分版本上不会真的重开文件，
+     * 而这里要修的恰恰是「文件句柄 / 读取状态」。
+     */
+    const src = v.currentSrc;
+    if (src) {
+      v.src = src;
+      v.load();
+      void v.play().catch(() => {});
+    }
+  },
+
   recoverFromStall(): void {
+    /**
+     * ★ 本地文件走**另一条路**，和下面这条网络恢复链完全无关
+     *
+     * 那套链想的是「换一条能走的流」：备用源 → 降清晰度 → 降 durl。
+     * 本地文件只有一个文件、一条路径，这三步一步都做不了 ——
+     * 原样落到第 ④ 步就是「暂停 + 提示检查网络」，纯属误导。
+     */
+    if (this.currentBvidIsLocal) {
+      this.recoverLocalStall();
+      return;
+    }
     /** 换源要保留播放位置（换 src 会清零） */
     this.rememberSeekPoint();
   
@@ -887,6 +1067,36 @@ export const playbackActions: ThisType<PlaybackContext> = {
   syncBufferState(): void {
     const el = this.videoEl();
     if (!el) return;
+    /**
+     * 同步「已加载」区间（进度条上那条暗一点的底色）
+     *
+     * 放在这里是因为 `syncBufferState` 正好挂在 `progress` / `seeked` /
+     * `canplaythrough` 上 —— 那三个事件就是 `buffered` 会变的时机，
+     * 再单独挂一个监听是重复的。
+     *
+     * 端点没变就不赋值：`progress` 一秒能来好几次，每次都换新数组会让整条
+     * 进度条白重渲染。
+     */
+    {
+      const next: { start: number; end: number }[] = [];
+      for (let i = 0; i < el.buffered.length; i += 1) {
+        next.push({ start: el.buffered.start(i), end: el.buffered.end(i) });
+      }
+      const prev = this.bufferedRanges;
+      let same = prev.length === next.length;
+      if (same) {
+        for (let i = 0; i < next.length; i += 1) {
+          if (
+            Math.abs(prev[i].start - next[i].start) > 0.05 ||
+            Math.abs(prev[i].end - next[i].end) > 0.05
+          ) {
+            same = false;
+            break;
+          }
+        }
+      }
+      if (!same) this.bufferedRanges = next;
+    }
     const ahead = this.bufferedAhead();
     this.bufferSeconds = ahead;
     const duration = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
@@ -980,10 +1190,11 @@ export const playbackActions: ThisType<PlaybackContext> = {
      * 「跳过缓存重试一次」对本地文件是纯浪费（没有缓存、没有签名过期），
      * 「跳下一条」更糟：文件只是被挪走了，用户要的是**指回去**，不是绕过它。
      *
-     * 所以先问一句文件还在不在，再分两条：
+     * 所以先问一句文件还在不在，再分三种：
      *  - **不在了**（播放中途被删 / 移走 / 盘掉了）→ 弹重新定位；
-     *  - **还在** → 那是解码问题（HEVC / 10bit / mkv 常见），
-     *    说清原因就停住，不要一边报错一边往下跳。
+     *  - **还在但读不动**（`MEDIA_ERR_NETWORK`）→ 提示读取失败，让用户查盘 / 换文件；
+     *  - **还在但解不出**（`DECODE` / `SRC_NOT_SUPPORTED`）→ 提示编码不支持。
+     * 三种都是「说清楚就停住」，不要一边报错一边往下跳。
      */
     if (this.currentBvidIsLocal && this.currentBvid) {
       const bvid = this.currentBvid;
@@ -992,7 +1203,23 @@ export const playbackActions: ThisType<PlaybackContext> = {
         .localVideoExists(bvid)
         .catch(() => ({ exists: false, filePath: null as string | null }));
       if (state.exists) {
-        ElMessage.error('这个本地文件解不出画面（多半是编码不支持，比如 HEVC / 10bit）');
+        /**
+         * 文件还在，但播放器报错 —— 得再分一次「读不动」还是「解不出」
+         *
+         * 这两类用户能做的事完全不同：
+         *  - **读不动**（`MEDIA_ERR_NETWORK`）：文件损坏、扇区坏、盘掉线 ——
+         *    让他去检查/换盘，跟编码无关
+         *  - **解不出**（`DECODE` / `SRC_NOT_SUPPORTED`）：文件是好的，只是
+         *    Chromium 不认这个编码（HEVC / 10bit / DTS 音轨）—— 换资源或转码
+         *
+         * 统一说「解不出画面」会把第一类人指到错误的方向上。
+         */
+        const code = this.videoEl()?.error?.code ?? 0;
+        if (code === 2) {
+          ElMessage.error('这个本地文件读取失败（文件可能损坏，或所在磁盘读不动）');
+        } else {
+          ElMessage.error('这个本地文件解不出画面（多半是编码不支持，比如 HEVC / 10bit）');
+        }
         return;
       }
       void this.onLocalFileMissing(bvid, state.filePath ?? '');
@@ -1285,10 +1512,30 @@ export const playbackActions: ThisType<PlaybackContext> = {
   videoUpDate(): void {
     const v = this.videoEl();
     if (!v) return;
-    this.currentTime = v.currentTime;
+    /**
+     * 长按快进的预览期间**不回写位置**
+     *
+     * 界面上的时间与进度条都由 `previewSeek` 接管了，这里一写就被拽回真实位置，
+     * 看着就是「按住时进度条不动」。其余逻辑（看门狗时间戳、预取、持久化）照跑，
+     * 否则长按超过停滞阈值会被当成卡死并触发 `recover()`。
+     */
+    if (this._seekPreview === null) this.currentTime = v.currentTime;
     this.duration = v.duration;
-    // 记录「播放位置最后一次前进」的时间，片尾看门狗靠它判断是不是真的卡住了
-    if (v.currentTime - this._progressPos > 0.05) {
+    /**
+     * 播放位置**变了**就算有进展 —— 前进和后退都算
+     *
+     * ⚠️ 这里踩过一个很隐蔽的坑：原来只判 `v.currentTime > _progressPos`（只认前进）。
+     * 用户把进度拖回去（或长按快进到头再往回），`currentTime` 小于 `_progressPos`，
+     * 之后不管播多久这个条件都不成立 → `_lastProgressAt` 再也不更新 →
+     * 停滞看门狗 11 秒后判定「这条流卡死」，本地文件还会走「检查网络 + 主动暂停」。
+     * 表现就是：播得好好的，突然弹「播放已暂停 / 检查网络」。
+     *
+     * 实测现场：`t=7.2` 而 `progress=343.0` —— 位置早就退回去了，时间戳却停在 343 那一刻。
+     *
+     * 用绝对差：位置真的动了（seek 回来也算）就刷新时间戳。
+     * seek 期间 `v.seeking` 为真、看门狗自己会让路，这里放宽是安全的。
+     */
+    if (Math.abs(v.currentTime - this._progressPos) > 0.05) {
       this._progressPos = v.currentTime;
       this._lastProgressAt = Date.now();
     }
@@ -1692,6 +1939,15 @@ export const playbackActions: ThisType<PlaybackContext> = {
   onEngineSwitch(index: number, item: PlayItem): void {
     this.queueStore.currentIndex = index;
     this.queueStore.currentKey = keyOf(item);
+    /** 换条了：长按预览的落点作废，否则新的一条会一直显示旧的时间、还不回写真实位置 */
+    this._seekPreview = null;
+    /**
+     * 换条了：旧的「已加载区间」也作废
+     *
+     * 不清的话，新视频起播那一瞬间进度条上还挂着上一条的暗色区间 ——
+     * 看着像「这一段已经好了」，其实点过去照样要等。
+     */
+    this.bufferedRanges = [];
     /**
      * 换条 = 上一次「手动挑的清晰度 / 音质」作废
      *
@@ -1809,6 +2065,14 @@ export const playbackActions: ThisType<PlaybackContext> = {
     this._stallSince = 0;
     // 换了源就重新给这条流机会（上一轮可能已经判定放弃过）
     this._stallGivenUp = false;
+    /**
+     * 本地文件的「原地重载」额度也给回来
+     *
+     * 注意只在这里复位：`recoverLocalStall` 走的是重设 `src` + `load()`
+     * 那条路，**不会**回到 `onEngineStream`，所以它自己不会把额度刷回去 ——
+     * 否则就成了无限重载。换条才该重新给。
+     */
+    this._localStallReloaded = false;
     /**
      * 换源时**不要立刻**亮缓冲提示：搜索 / 地址都有缓存时常常 200~400ms
      * 就出画了，提示亮一下再灭反而像闪屏。延迟 500ms，真慢还是会显示。

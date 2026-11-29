@@ -12,6 +12,49 @@ import electronApi from '../api/electron';
 import { usePlaybackStore } from './playback';
 import { useUiStore } from './ui';
 
+/**
+ * 长按左右方向键：一次跳多少秒、多久跳一次
+ *
+ * 节奏交给自己的定时器，不用系统的按键重复：`keydown` 的重复速率是用户在系统设置里
+ * 调的（默认 500ms 起、之后约 30ms），既不能保证 100ms，也完全不受我们控制。
+ */
+const SEEK_STEP_S = 10;
+const SEEK_HOLD_INTERVAL_MS = 100;
+/**
+ * 时间提示最短刷新间隔
+ *
+ * 100ms 一条 `ElMessage` 会刷屏（还排队）。但也不能不更新 —— 用户长按时盯着的
+ * 就是这个数在跳。折中：跳的频率不变，提示 150ms 刷一条。
+ */
+const SEEK_TOAST_INTERVAL_MS = 150;
+
+/** 长按的重复定时器（模块级：它不是界面状态，没必要进 store 快照） */
+let seekHoldTimer: ReturnType<typeof setInterval> | null = null;
+/** 当前这条「时间」提示，刷新时先关掉再弹，避免 100ms 叠一屏 */
+let seekToast: { close: () => void } | null = null;
+let seekToastAt = 0;
+/**
+ * 长按期间累积到的落点（`null` = 没在累加）
+ *
+ * ★ 按住时**不真跳**，只在松手那一下 `changeTime` 过去。
+ * 每 100ms 真 seek 一次，dash/MSE 会一直卡在 `seeking`（要清缓冲重新取分片），
+ * 画面看着像抽搐，而且一次长按等于几十次无用的解码器打断。
+ */
+let seekHoldTarget: number | null = null;
+
+const clearSeekTimer = (): void => {
+  if (seekHoldTimer) {
+    clearInterval(seekHoldTimer);
+    seekHoldTimer = null;
+  }
+};
+
+const clearSeekToast = (): void => {
+  seekToast?.close();
+  seekToast = null;
+  seekToastAt = 0;
+};
+
 /** ===== state ===== */
 export type WindowState = Pick<
   AppData,
@@ -92,6 +135,13 @@ export interface WindowActions {
   toggleLock(force?: boolean): void;
   anyDialogOpen(): boolean;
   handleKeydown(e: KeyboardEvent): void;
+  handleKeyup(e: KeyboardEvent): void;
+  /** 开始长按快进 / 快退（`dir`：1 = 向后，-1 = 向前） */
+  startSeekHold(dir: 1 | -1): void;
+  /** 结束长按：停定时器、收掉那条时间提示 */
+  stopSeekHold(): void;
+  /** 跳一步并刷新时间提示（长按期间被定时器反复调用） */
+  seekStep(dir: 1 | -1): void;
 }
 
 export type WindowContext = WindowState & WindowGetters & WindowActions;
@@ -245,21 +295,16 @@ export const windowActions: ThisType<WindowContext> = {
         ElMessage.success(`当前音量:${this.playbackStore.currentVolume}`);
         break;
       case 'ArrowRight':
+      case 'ArrowLeft': {
         e.preventDefault();
-        if (this.playbackStore.duration) {
-          this.playbackStore.changeTime(Math.min(this.playbackStore.duration, this.playbackStore.currentTime + 5));
-          ElMessage.success(
-            `${this.playbackStore.formatTime(this.playbackStore.currentTime)}/${this.playbackStore.formatTime(this.playbackStore.duration)}`,
-          );
-        }
+        /**
+         * 系统的按键重复（`e.repeat`）不接力：节奏已经交给 `startSeekHold` 的定时器，
+         * 两条一起跑会变成「系统重复 + 100ms 定时器」叠加，越按跳得越快。
+         */
+        if (e.repeat) break;
+        this.startSeekHold(e.code === 'ArrowRight' ? 1 : -1);
         break;
-      case 'ArrowLeft':
-        e.preventDefault();
-        this.playbackStore.changeTime(Math.max(0, this.playbackStore.currentTime - 5));
-        ElMessage.success(
-          `${this.playbackStore.formatTime(this.playbackStore.currentTime)}/${this.playbackStore.formatTime(this.playbackStore.duration)}`,
-        );
-        break;
+      }
       case 'KeyF':
         e.preventDefault();
         this.toggleFullscreen();
@@ -276,6 +321,86 @@ export const windowActions: ThisType<WindowContext> = {
         if (this.isFullscreen) this.toggleFullscreen();
         break;
     }
+  },
+
+  handleKeyup(e: KeyboardEvent): void {
+    if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') this.stopSeekHold();
+  },
+
+  /**
+   * 长按开始：先算一步落点，再挂上 100ms 的重复
+   *
+   * 「先算一步」是刻意的：轻点一下（按下就松开）也应该跳 10 秒，
+   * 不能因为没到 100ms 就什么都不做。
+   */
+  startSeekHold(dir: 1 | -1): void {
+    clearSeekTimer();
+    clearSeekToast();
+    seekHoldTarget = null;
+    /** 上一轮要是没提交（比如窗口失去焦点），先把界面拉回真实位置 */
+    this.playbackStore.cancelSeekPreview();
+    this.seekStep(dir);
+    seekHoldTimer = setInterval(() => this.seekStep(dir), SEEK_HOLD_INTERVAL_MS);
+  },
+
+  /**
+   * 结束长按：**这时候才真的跳**
+   *
+   * 按住期间只把界面（时间 + 进度条）推到预览落点，视频原地不动 —— 每 100ms
+   * 真 seek 一次，dash/MSE 会一直卡在 `seeking`（要清缓冲重新取分片），
+   * 网络请求也跟着刷。松手一次 `changeTime` 过去，走的是和拖进度条同一条路。
+   */
+  stopSeekHold(): void {
+    clearSeekTimer();
+    clearSeekToast();
+    const target = seekHoldTarget;
+    seekHoldTarget = null;
+    if (target === null) {
+      this.playbackStore.cancelSeekPreview();
+      return;
+    }
+    this.playbackStore.commitSeekPreview();
+  },
+
+  /**
+   * 往落点方向再走一步（只算位置，不碰视频）
+   *
+   * ★ 基准只用 `seekHoldTarget` / store 的 `currentTime`，**绝不读 `el.currentTime`**
+   *
+   * 踩过的坑：原来第一次步进（`seekHoldTarget` 还是 null）会拿 `<video>` 的
+   * `currentTime` 当基准。而上一次长按提交、视频正在 seek 的那个瞬间，
+   * `el.currentTime` 会短暂返回 **0**（数据还没到，播放器把位置当未知）——
+   * 于是第二次长按从 0 起算，一跳就回到开头。日志里的现场正是
+   * `t=111.6` 之后 4 毫秒变成 `t=0.0`。
+   *
+   * store 的 `currentTime` 是「用户认知的位置」：`changeTime` 会立刻写回，
+   * 进度条显示的也是它，拿它当基准才是对的。
+   */
+  seekStep(dir: 1 | -1): void {
+    const playback = this.playbackStore;
+    /** 时长还没就绪（正在解析 / 缓冲）时不跳，否则夹出来的位置没有意义 */
+    if (!playback.duration) return;
+    const base = seekHoldTarget ?? playback.currentTime;
+    const duration = playback.duration;
+    const next = Math.max(0, Math.min(duration, base + dir * SEEK_STEP_S));
+    /** 已经顶到 0 / 片尾：停掉重复，落点留着等松手提交 */
+    if (next === base) {
+      clearSeekTimer();
+      if (seekHoldTarget === null) seekHoldTarget = next;
+      return;
+    }
+    seekHoldTarget = next;
+    /** 进度条 / 时间跟着走（只是预览，视频还在原地） */
+    playback.previewSeek(next);
+
+    const now = Date.now();
+    if (now - seekToastAt < SEEK_TOAST_INTERVAL_MS) return;
+    seekToastAt = now;
+    /** 先关再弹：100ms 一条会叠成一列，看着像卡住了 */
+    seekToast?.close();
+    seekToast = ElMessage.success(
+      `${playback.formatTime(next)}/${playback.formatTime(duration)}`,
+    );
   }
 };
 
