@@ -452,6 +452,16 @@ export const systemActions: ThisType<SystemContext> = {
       // 托盘菜单是个迷你控制台：进度条与音量跟着实时走
       position: this.playbackStore.currentTime || 0,
       duration: this.playbackStore.duration || 0,
+      /**
+       * A/B 区间（托盘只画一条线，不提供拖动）
+       *
+       * 壁纸模式下控制栏藏起来、键盘也收不到，托盘是唯一能看出「正在循环
+       * 哪一段」的地方。不带这三项的话，用户只听到十几秒就跳回去，
+       * 会以为播放器卡住了。
+       */
+      abEnabled: this.playbackStore.abEnabled,
+      abA: this.playbackStore.abA,
+      abB: this.playbackStore.abB,
       volume: this.playbackStore.currentVolume,
       muted: this.playbackStore.isMuted,
       // 登录态一起带上，防主进程那份和这边不一致

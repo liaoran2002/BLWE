@@ -173,6 +173,10 @@ let trayTitle = ''
 /** 托盘菜单进度条要用的播放位置 / 时长（秒） */
 let trayPosition = 0
 let trayDuration = 0
+/** A/B 区间（秒）：托盘菜单里那条区间线用；`trayAbEnabled` 为假时不画 */
+let trayAbEnabled = false
+let trayAbA = 0
+let trayAbB = 0
 /** 托盘菜单音量按钮要用的音量与静音状态 */
 let trayVolume = 70
 let trayMuted = false
@@ -396,6 +400,18 @@ function createMainWindow(): void {
       console.warn('[win] 已拦截站外导航:', url)
     }
   })
+  /**
+   * 把渲染层的 `console.log` 转发到主进程终端
+   *
+   * 渲染进程的日志默认只留在 DevTools 里，而有些操作（拖 A/B 把手）
+   * 根本没法一边拖一边开着 DevTools 看 —— 转发出来才能在 dev 终端里读到。
+   * 只在开发时挂：打包后没有终端，白白多一个 IPC 回流。
+   */
+  if (!app.isPackaged) {
+    mainWindow.webContents.on('console-message', (event) => {
+      console.log(`[renderer] ${event.message}`)
+    })
+  }
   // 不允许弹出新窗口（外链走系统浏览器）
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
@@ -1510,6 +1526,9 @@ function getTrayMenuState(): TrayMenuState {
     title: (trayTitle || '').replace(/<[^>]*>/g, '').trim(),
     position: trayPosition,
     duration: trayDuration,
+    abEnabled: trayAbEnabled,
+    abA: trayAbA,
+    abB: trayAbB,
     volume: trayVolume,
     muted: trayMuted,
     // 工作区：菜单里那一项按它显示「歌单管理」还是「视频管理」
@@ -2270,6 +2289,10 @@ void app.whenReady().then(async () => {
       // 托盘菜单是个迷你控制台：进度条与音量按钮都要跟着实时走
       if (state.position !== undefined) trayPosition = state.position
       if (state.duration !== undefined) trayDuration = state.duration
+      // A/B 区间：菜单里那条线（壁纸模式下这是唯一能看出「在循环哪段」的地方）
+      if (state.abEnabled !== undefined) trayAbEnabled = state.abEnabled
+      if (state.abA !== undefined) trayAbA = state.abA
+      if (state.abB !== undefined) trayAbB = state.abB
       if (state.volume !== undefined) trayVolume = state.volume
       if (state.muted !== undefined) trayMuted = state.muted
       // 定时倒计时：菜单里那一项显示「定时 12:34」（到 00:00 变红）

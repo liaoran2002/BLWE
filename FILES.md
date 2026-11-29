@@ -911,6 +911,12 @@ relocateLocalVideo(bvid, newPath) → 只改 durl_url，**bvid 不变**
 **职责**：算本地构建指纹、问 GitHub 要发布页上的指纹、比出「有没有新版」，然后**只提示**。
 不做自动下载、不做静默安装 —— 国内从 GitHub 拉 100MB 断在半路比手动下载更糟。
 
+便携版的「一键替换」是另一件事：独立脚本 `update-portable.ps1`，放在便携版 exe 旁边，
+**不进仓库、不进安装包**。它自己不发下载请求：先拉在线节点列表测速挑最快的镜像，
+再交给 `curl.exe` 下载（避开浏览器对 exe 的 SmartScreen 拦截），下完校验 GitHub 官方
+sha256 才替换。为什么不做进程序、以及 PCL2 那次争议给出的硬约束，
+见 `ARCHITECTURE.md` 的「便携版自更新：只给脚本，不放进程序」。
+
 | 导出 | 作用 |
 | :--- | :--- |
 | `localFingerprint()` | `resources/app.asar` 的 sha256；开发模式返回 `null` |

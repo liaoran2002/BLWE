@@ -139,6 +139,24 @@
         opacity: 0;
         transition: opacity 0.12s;
       }
+      /*
+         * A/B 区间线：画在轨道**下方**，不压播放进度
+         *
+         * 「已播放到哪」和「在循环哪一段」是两件事，画在同一条上会互相干扰。
+         * 用线而不是两个端点：这条进度条可用宽度不到 150px，10 秒区间只有 8px，
+         * 两个 2px 的点挨在一起会被看成一坨。
+         */
+      .seek-range {
+        position: absolute;
+        left: 0;
+        top: 11px;
+        height: 2px;
+        width: 0;
+        border-radius: 1px;
+        background: rgba(var(--text-rgb), 0.6);
+        pointer-events: none;
+        display: none;
+      }
       .seek:hover .seek-thumb,
       .seek-track:active .seek-thumb {
         opacity: 1;

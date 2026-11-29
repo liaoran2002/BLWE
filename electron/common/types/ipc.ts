@@ -748,6 +748,14 @@ export interface TrayState {
   position?: number
   /** 视频总时长（秒） */
   duration?: number
+  /**
+   * A/B 区间（秒）—— 托盘菜单只画线，不提供拖动
+   *
+   * 三项一起带上，缺任意一项主进程就没法算出区间线的位置。
+   */
+  abEnabled?: boolean
+  abA?: number
+  abB?: number
   /** 当前音量（0~100） */
   volume?: number
   muted?: boolean
@@ -820,6 +828,18 @@ export interface TrayMenuState {
   position: number
   /** 视频总时长（秒） */
   duration: number
+  /**
+   * A/B 区间循环是否点亮（只有单曲循环下才可能为真）
+   *
+   * 托盘里**只画不拖**：菜单那条进度条可用宽度不到 150px，一首 3 分钟的歌
+   * 约 1.2 秒/像素，拖端点根本拖不准（主界面是 0.3 秒/像素）。
+   * 它的用途是「壁纸模式下也能看出正在循环哪一段」—— 那时控制栏和键盘都不可达。
+   */
+  abEnabled: boolean
+  /** A/B 区间起点（秒）；`abEnabled` 为假时无意义 */
+  abA: number
+  /** A/B 区间终点（秒）；`abEnabled` 为假时无意义 */
+  abB: number
   /** 当前音量（0~100） */
   volume: number
   muted: boolean

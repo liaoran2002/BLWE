@@ -258,6 +258,32 @@ export interface AppData {
    * 所以预览时由这里接管 `currentTime`，`timeupdate` 暂停回写。
    */
   _seekPreview: number | null
+  /**
+   * A/B 区间循环：是否已点亮（**只在单曲循环下**才有意义）
+   *
+   * 与「单曲循环」是叠加关系：单曲循环管「一直播这一条」，A/B 管「只播
+   * 这一条里的某一段」。所以它**不持久化** —— 换模式、换条、关软件都该回到
+   * 「不设区间」，也不进 `AppSetting`。
+   */
+  abEnabled: boolean
+  /** A/B 区间起点（秒）。恒小于 `abB`，两者最小间隔 0.5 秒 */
+  abA: number
+  /** A/B 区间终点（秒）。点亮时取的是当时的片长 */
+  abB: number
+  /**
+   * 是否正在拖 A/B 把手
+   *
+   * 拖动期间必须停掉循环判定：把 B 往回拖、刚拖过当前播放位置的那一瞬间，
+   * 判定会立刻把视频拉回 A —— 手还在拖，画面已经跑了。
+   */
+  _abDragging: boolean
+  /**
+   * A/B 循环判定定时器
+   *
+   * 50ms 一判。不能挂在 `timeupdate` 上：它约 4Hz，每圈最多晚 250ms 才
+   * 发现到了 B —— 学唱、抠一段动作时，每圈多播小半秒是听得出、看得出的。
+   */
+  _abTimer: ReturnType<typeof setInterval> | null
   /** 是否正在缓冲（换源 / 拖动后 MSE 重新拉流的那段） */
   buffering: boolean
   /** 缓冲百分比（0-100，朝「够播」推进） */

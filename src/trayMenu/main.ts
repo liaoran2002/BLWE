@@ -59,8 +59,12 @@ const seekFill = document.createElement('div')
 seekFill.className = 'seek-fill'
 const seekThumb = document.createElement('div')
 seekThumb.className = 'seek-thumb'
+/** A/B 区间线：只显示不拖 —— 这条进度条太窄，拖端点拖不准 */
+const seekRange = document.createElement('div')
+seekRange.className = 'seek-range'
 seekTrack.appendChild(seekFill)
 seekTrack.appendChild(seekThumb)
+seekTrack.appendChild(seekRange)
 seekWrap.appendChild(seekTrack)
 
 /** 时间：左边已播、右边总长（flex 两端对齐，中间不加分隔符） */
@@ -288,6 +292,31 @@ const paintSeek = (ratio: number, position: number, duration: number): void => {
   timeTotal.textContent = formatTime(duration)
 }
 
+/**
+ * A/B 区间线
+ *
+ * 托盘里**只显示、不操作**。原因不是偷懒：这条进度条可用宽度不到 150px，
+ * 一首 3 分钟的歌约 1.2 秒/像素，两个端点拖起来根本对不准（主界面是
+ * 0.3 秒/像素）。托盘的职责是「看一眼」，精细调整回主界面做。
+ *
+ * 但它必须显示：壁纸模式下控制栏整条隐藏、键盘也收不到，菜单是唯一能看出
+ * 「现在循环的是哪一段」的地方。不显示的话，用户听到十几秒就跳回去，
+ * 会以为播放器卡住了。
+ */
+const paintAb = (state: TrayMenuState): void => {
+  const total = state.duration
+  if (!state.abEnabled || !total || !Number.isFinite(total) || total <= 0) {
+    seekRange.style.display = 'none'
+    return
+  }
+  const toPct = (s: number): number => Math.min(100, Math.max(0, (s / total) * 100))
+  const left = toPct(state.abA)
+  const right = toPct(state.abB)
+  seekRange.style.display = 'block'
+  seekRange.style.left = `${left}%`
+  seekRange.style.width = `${Math.max(0, right - left)}%`
+}
+
 const ratioFromEvent = (e: PointerEvent): number => {
   const r = seekTrack.getBoundingClientRect()
   return r.width > 0 ? Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) : 0
@@ -471,6 +500,7 @@ const apply = (state: TrayMenuState): void => {
   if (state.volume > 0) lastNonZeroVol = state.volume
   if (!volDragging) paintVolume(state.volume, state.muted)
   if (!seeking) paintSeek(ratioOf(state), state.position, state.duration)
+  paintAb(state)
   renderList(state)
 }
 
