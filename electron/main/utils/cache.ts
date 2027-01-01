@@ -850,119 +850,36 @@ export const updateVideoResult = (
   }
 }
 
-/**
- * 统计：视频条数 / 近似占用字节数
- *
- * 为什么是「近似」：SQLite 的实际占用要跑 `dbstat` 虚拟表（需要编译选项），
- * 代价高且不稳。而这里要回答的问题只是「缓存有多大、要不要清一下」，
- * 按地址相关列的字符数估算足够了（它们占了绝大部分体积，
- * 和旧实现相比统计口径从「文件大小」变成「JSON 文本长度」，量级一致）。
- *
- * 口径跟着 schema 演进：原来算的是 `playurl_result` + `view_result` 两个整包 JSON，
- * v2 起改算结构化列，v4 又去掉了 `support_formats`（那是静态映射，不该落库）。
- * 现在算 `durl_url` + `dash_video` + `dash_audio` 三列 —— `dash_*` 是完整数组，
- * 仍然是体积大头。
- *
- * `count` 的口径是**视频条数**，不是「关键词个数」—— 界面上写的是
- * 「N 个视频」，因为一条 dash 数组可能几十 KB，按关键词数看不出体积差异。
- */
+/** 按 BV 统计有在线地址的视频。本地文件路径和永久候选不占这个额度。 */
 export const getStats = (): CacheStats => {
-  try {
-    /**
-     * 条数口径是「候选条目数」= `song_videos` 行数
-     *
-     * 不能数 `videos`：拆表后一个 bvid 只有一行实体，同一个视频同时出现在
-     * 两首歌的候选里只算 1，统计会明显偏小。而界面上写的是「N 个视频」，
-     * 用户看到的是候选列表里那些条目。
-     */
-    const count =
-      (
-        getDb().prepare(`SELECT COUNT(*) AS count FROM song_videos`).get() as
-          | { count: number }
-          | undefined
-      )?.count ?? 0
-    /**
-     * 体积按 `videos` 算（地址列都在它上面）
-     *
-     * bvid 唯一之后这个数字反而更准了：旧结构里同一个 bvid 在 3 首歌里
-     * 会被计 3 份体积（数字虚高）。
-     */
-    const row = getDb()
-      .prepare(
-        `SELECT COALESCE(SUM(LENGTH(durl_url)), 0)   AS durlBytes,
-                COALESCE(SUM(LENGTH(dash_video)), 0) AS videoBytes,
-                COALESCE(SUM(LENGTH(dash_audio)), 0) AS audioBytes
-           FROM videos`,
-      )
-      .get() as
-      | { durlBytes: number; videoBytes: number; audioBytes: number }
-      | undefined
-    const bytes = (row?.durlBytes ?? 0) + (row?.videoBytes ?? 0) + (row?.audioBytes ?? 0)
-    return { count, bytes }
-  } catch (err) {
-    console.error('[cache] 统计失败:', err)
-    return { count: 0, bytes: 0 }
-  }
+  const row = getDb().prepare(`
+    SELECT COUNT(*) AS count,
+           COALESCE(SUM(COALESCE(LENGTH(durl_url),0) + COALESCE(LENGTH(dash_video),0)
+             + COALESCE(LENGTH(dash_audio),0)),0) AS bytes
+      FROM videos WHERE ${NOT_LOCAL_VIDEO}
+       AND (durl_url IS NOT NULL OR dash_video IS NOT NULL OR dash_audio IS NOT NULL)
+  `).get() as CacheStats
+  return { count: Number(row.count), bytes: Number(row.bytes) }
 }
 
-/**
- * 清理过期
- *
- * 「过期」现在只有一种含义：**播放直链过期**（元数据永不过期）。
- * 时长取设置里的 `cache.searchResultExpireMs`（0 = 永久，等于不清）。
- *
- * 顺手跑一次孤儿 GC：拆表后「删候选关系」不会连带删视频实体
- * （实体可能被别的搜索键 / 视频列表引用），没人引用的那些只能靠这里回收。
- */
-export const prune = (): CacheStats => {
-  const maxAge = Number(getSetting()['cache.searchResultExpireMs']) || 0
-  clearExpiredPlayurl(maxAge)
+/** 手动清理时向界面报告失败，避免事务回滚后仍提示成功。 */
+export const prune = (): CacheStats => tx(() => {
+  const maxAge = Number(getSetting()['cache.searchResultExpireMs'])
+  if (Number.isFinite(maxAge) && maxAge > 0) clearAddresses(Date.now() - maxAge)
   gcOrphanVideos()
   return getStats()
-}
+})
 
-/**
- * 清空全部缓存
- *
- * 语义是「回到干净状态」：**搜索候选、收藏、选中视频、播放地址**一起清掉。
- * 界面上那个按钮的文案也是「全部清除」，两边必须一致。
- *
- * ## ⚠️ 但要保住某站视频列表
- *
- * 那些条目不是「缓存」，是用户导入的内容（收藏夹 / 合集）。如果按旧实现
- * 一句 `DELETE FROM videos` 全清，视频列表会变成几百行「只有 bvid、没有标题」的空壳。
- * 所以分成三步：
- *
- *  1. 删掉全部候选关系（`song_videos`）—— 包括历史遗留的 `bv:<bvid>` 假关系行
- *     （那是「视频借用搜索链路」时代的产物，现在视频条目只活在
- *     `videolist_items` + `videos` 里，不再有假关系）；
- *  2. 地址列一律清空 —— 这是体积大头，用户点这个按钮就是为了腾空间；
- *  3. 实体行只保留「`videolist_items` 还在引用」的那些。
- *
- * `playlists` / `playlist_songs` / `videolists` / `videolist_items` **不在这里清**：
- * 那是歌单与列表本身，不是缓存。
- */
+/** 只清可重新解析的地址。候选关系、收藏和已选版本均为用户数据。 */
 export const clearAll = async (): Promise<boolean> => {
   try {
-    const before = getStats().count
     tx(() => {
-      const db = getDb()
-      db.prepare(`DELETE FROM song_videos`).run()
-      db.prepare(`DELETE FROM song_meta`).run()
-      db.prepare(
-        `UPDATE videos
-            SET durl_url = NULL, dash_video = NULL, dash_audio = NULL,
-                dash_duration = NULL, playurl_at = NULL
-          WHERE ${NOT_LOCAL_VIDEO}`,
-      ).run()
-      db.prepare(
-        `DELETE FROM videos WHERE bvid NOT IN (SELECT bvid FROM videolist_items)`,
-      ).run()
+      clearAddresses()
+      gcOrphanVideos()
     })
-    console.log(`[cache] 已清空缓存（${before} 条候选 + 全部播放地址；视频列表内容保留）`)
     return true
   } catch (err) {
-    console.error('[cache] 清空失败:', err)
+    console.error('[cache] 清空播放地址失败:', err)
     return false
   }
 }
@@ -1294,25 +1211,24 @@ export const setSearchLoginState = (cacheKey: string, state: boolean | null): vo
  * 所以**保守地一并清掉**，让下次播放时重新解析。这样处理是安全的：
  * 清掉的只是地址，重新解析回来就有正确的 `playurl_at` 了。
  */
+const clearAddresses = (cutoff?: number): void => {
+  const result = getDb().prepare(`
+    UPDATE videos
+       SET durl_url = NULL, dash_video = NULL, dash_audio = NULL,
+           dash_duration = NULL, playurl_at = NULL
+     WHERE ${NOT_LOCAL_VIDEO}
+       AND (durl_url IS NOT NULL OR dash_video IS NOT NULL OR dash_audio IS NOT NULL
+            OR dash_duration IS NOT NULL OR playurl_at IS NOT NULL)
+       AND (? IS NULL OR playurl_at IS NULL OR playurl_at < ?)
+  `).run(cutoff ?? null, cutoff ?? null)
+  if (result.changes) console.log(`[cache] 已清理 ${result.changes} 条播放地址`)
+}
+
+/** 设置变更触发的后台清理失败时不影响保存设置。 */
 export const clearExpiredPlayurl = (maxAgeMs: number): void => {
   if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return
   try {
-    const cutoff = Date.now() - maxAgeMs
-    const result = getDb()
-      .prepare(
-        `UPDATE videos
-            SET durl_url = NULL, dash_video = NULL, dash_audio = NULL,
-                dash_duration = NULL, playurl_at = NULL
-          WHERE (durl_url IS NOT NULL OR dash_video IS NOT NULL OR dash_audio IS NOT NULL
-                 OR dash_duration IS NOT NULL)
-            AND (playurl_at IS NULL OR playurl_at < ?)
-            AND ${NOT_LOCAL_VIDEO}`,
-      )
-      .run(cutoff)
-    const changed = Number(result.changes) || 0
-    if (changed > 0) {
-      console.log(`[cache] 已清理 ${changed} 条过期播放地址（元数据与收藏保留）`)
-    }
+    clearAddresses(Date.now() - maxAgeMs)
   } catch (err) {
     console.error('[cache] 清理过期播放地址失败:', err)
   }

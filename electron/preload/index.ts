@@ -44,7 +44,7 @@ import type {
   VideoMetaInput,
 } from '@common/types/playlist'
 import type { CacheStats } from '@common/types/cache_stats'
-import type { PlaybackProgress, PlaybackSource, PlaybackSourceKind } from '@common/types/playback'
+import type { PlaybackPosition, PlaybackProgress, PlaybackSource, PlaybackSourceKind } from '@common/types/playback'
 import type {
   UpdateAvailablePayload,
   UpdateCheckResult,
@@ -129,6 +129,8 @@ const api = {
     rendererInvoke('api:fillVideoDuration', { cacheKey, bvid, duration }),
   getSelectedBvid: (cacheKey: string): Promise<string | null> =>
     rendererInvoke('api:getSelectedBvid', { cacheKey }),
+  rememberSongVideo: (cacheKey: string, bvid: string): Promise<void> =>
+    rendererInvoke('api:rememberSongVideo', { cacheKey, bvid }),
   resolveVideoUrl: (
     bvid: string,
     keyword?: string,
@@ -286,8 +288,8 @@ const api = {
     rendererInvoke('playback:setSource', { kind, id }),
   savePlaybackProgress: (progress: PlaybackProgress): Promise<void> =>
     rendererInvoke('playback:progress', progress),
-  savePlaybackPosition: (seconds: number): Promise<void> =>
-    rendererInvoke('playback:position', { seconds }),
+  savePlaybackPosition: (position: PlaybackPosition): Promise<void> =>
+    rendererInvoke('playback:position', position),
   // #endregion
 
   // #region 本地视频文件（丢了之后怎么救）
@@ -336,6 +338,8 @@ const api = {
   // #region 壁纸
   wallpaperToggle: (): Promise<boolean> => rendererInvoke('wallpaper:toggle'),
   wallpaperIsEnabled: (): Promise<boolean> => rendererInvoke('wallpaper:isEnabled'),
+  onWallpaperAudioOnly: (cb: (enabled: boolean) => void): RemoveListener =>
+    rendererOn('wallpaper:audioOnly', cb),
   onWallpaperState: (cb: (enabled: boolean) => void): RemoveListener =>
     rendererOn('wallpaper:state', cb),
   onWallpaperUnavailable: (cb: (reason: string) => void): RemoveListener =>

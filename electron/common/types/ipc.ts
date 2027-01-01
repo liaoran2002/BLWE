@@ -191,14 +191,7 @@ export interface IpcChannelMap {
   }
   /** 某首歌上次播的视频 bvid；没有记录返回 null（调用方回落到搜索结果第一条） */
   'api:getSelectedBvid': { params: { cacheKey: string }; result: string | null }
-  /*
-   * 注意这里**没有** `api:setSelectedBvid`。
-   *
-   * 写入完全由 `api:resolveVideo` 内部完成（每次真正切到某个视频时一行 upsert）。
-   * 曾经有过一个独立的 set 频道，是给「渲染层在切歌前 / 退出时集中写一次」用的 ——
-   * 那是 JSON 时代的省写盘手段（每写一次都要重写整个候选列表），
-   * 换 SQLite 之后按主键更新一行就够了，那个频道随之删掉（已无调用方）。
-   */
+  'api:rememberSongVideo': { params: { cacheKey: string; bvid: string }; result: void }
   'api:resolveVideo': {
     params: {
       bvid: string
@@ -251,9 +244,9 @@ export interface IpcChannelMap {
        * 机器可读的错误码（给人看的那句话在 `error` 里）
        *
        * - `LOCAL_MISSING`：本地文件不存在（路径在 `detail` 里），值得弹修复入口；
-       * - `AUTH_FAILED`：某站登录失效（历史原因这个码一直放在 `error` 里）。
+       * - 只有 `UNAVAILABLE` 表示平台明确确认单条失效。
        */
-      code?: 'LOCAL_MISSING' | 'AUTH_FAILED'
+      code?: ResolveFailureCode
       /** 错误细节（目前只有 `LOCAL_MISSING` 用：文件原本的绝对路径） */
       detail?: string
       error?: string
@@ -526,7 +519,7 @@ export interface IpcChannelMap {
   /** 上报「切到哪一条」：写 `playback_state` 的 kind / id / index（只在切歌时调） */
   'playback:progress': { params: import('./playback').PlaybackProgress; result: void }
   /** 上报「播到第几秒」：只写 userData/last_position 小文件（每秒一次） */
-  'playback:position': { params: { seconds: number }; result: void }
+  'playback:position': { params: import('./playback').PlaybackPosition; result: void }
   // #endregion
 
   // #region 本地视频文件（丢了之后怎么救）
@@ -694,6 +687,7 @@ export interface IpcEventMap {
   /** 托盘菜单点音量图标：静音开关 */
   'tray:toggleMute': void
   'wallpaper:state': boolean
+  'wallpaper:audioOnly': boolean
   /**
    * 壁纸模式不可用（原生层加载失败 / 找不到 WorkerW 等）
    *
@@ -740,6 +734,8 @@ export interface UserInfo {
 
 export interface TrayState {
   paused?: boolean
+  /** 自动暂停原因。手动暂停和恢复播放都传 null。 */
+  pauseReason?: import('../playbackPause').PauseReason | null
   /** 当前循环模式（字符串枚举，见 PLAY_LOOP_MODES） */
   loopMode?: string
   /** 当前在播什么（`歌曲名 - 歌手名`），托盘提示与菜单顶部都用它 */
@@ -820,6 +816,8 @@ export interface TrayMenuState {
   loopModeName: string
   isLoggedIn: boolean
   wallpaperEnabled: boolean
+  /** 脱离桌面未确认，保留重试入口。 */
+  wallpaperRestoreFailed: boolean
   /** 主窗口是不是被藏起来了（关闭到托盘）——菜单那一项要显示「恢复窗口」 */
   windowHidden: boolean
   /** 当前在播什么（`歌曲名 - 歌手名`）；空表示没在播 */
@@ -859,3 +857,5 @@ export interface TrayMenuState {
   /** 定时剩余秒数；`0` 表示没设定时，或者已经归零（界面用红色 `00:00` 表示后者） */
   sleepRemainSec: number
 }
+
+export type ResolveFailureCode = 'LOCAL_MISSING' | 'AUTH_FAILED' | 'RATE_LIMIT' | 'UNAVAILABLE' | 'NETWORK' | 'TIMEOUT' | 'RESOLVE_FAILED'

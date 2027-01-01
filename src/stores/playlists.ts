@@ -139,7 +139,7 @@ export const usePlaylistStore = defineStore('playlists', () => {
       updatedAt: now,
     }
     playlists.value = [...playlists.value, record]
-    currentId.value = record.id
+    // 管理页新建歌单只改变浏览位置，点播放时才切换 currentId。
     await persist()
     return record
   }

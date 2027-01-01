@@ -8,7 +8,6 @@
  */
 import type { RemoveListener } from '@common/types/ipc'
 import type { DashStreamsPayload, QualityOptionsPayload } from '@common/types/ipc'
-import type { VideoListItem } from '@common/types/playlist'
 import type { PlayItem } from './playItem';
 import type { DashSession } from '../utils/dashPlayer'
 import type { PlaybackEngine } from '../utils/playbackEngine'
@@ -20,22 +19,12 @@ export interface LoopModeIndex {
   random: 2
 }
 
-/**
- * 列表弹层类型
- *
- *  - `songList`  歌单：**MV 的播放队列**，一行一首歌。OV 里没有这个东西。
- *  - `videoList` 视频列表：一行一个视频。两个工作区里都有，但来源不同：
- *                OV 是当前这一列的全部条目（合集 / 收藏夹），
- *                MV 是当前这首歌的备选（搜索结果里的一条一个版本）。
- *
- * 原来是 `list` / `vList` —— 名字既不像英文也不像中文，读代码时得先猜。
- */
-export type ListType = 'none' | 'songList' | 'videoList'
+/** 播放队列与当前歌曲的版本选择面板。管理页有独立的浏览状态。 */
+export type ListType = 'none' | 'queue' | 'versions'
 
 /** VideoControls 派发的控制动作 */
 export type VideoControlAction =
-  | 'songList'
-  | 'videoList'
+  | Exclude<ListType, 'none'>
   | 'before'
   | 'playControls'
   | 'next'
@@ -147,8 +136,6 @@ export interface AppData {
    * 切模式时播放不打断，所以「在看哪个列表」和「在播哪个列表」可以不是同一个。
    */
   browseVideoListId: string
-  /** 视频管理页当前浏览列表的条目（从库里读，切换 / 编辑后重载） */
-  ovSongs: VideoListItem[]
   /** 已经提示过「还没有任何列表」（避免每次兜底加载都再弹一次） */
   _emptyNotified: boolean
   /** OV 下连续「取不到播放地址」的条数（达到上限就停止自动跳过） */
@@ -240,12 +227,10 @@ export interface AppData {
   _sleepTimer: import('../utils/sleepTimer').SleepTimer | null
   /** `SleepTimer` 的订阅取消函数 */
   _sleepUnsub: (() => void) | null
-  /** 同一个视频的连续失败次数，达到上限就跳过该曲，避免无限重试 */
+  /** 同一条视频自动重取媒体地址的失败计数 */
   _videoErrorCount: number
   /** 正在播的这条是不是本地视频文件（由 `resolveVideo` 回的 `isLocal` 决定） */
   currentBvidIsLocal: boolean
-  /** 这次会话里已经弹过「文件丢了」的 bvid（同一个只问一次） */
-  _missingPrompted: string[]
   /** 视频加载完成后要跳转到的秒数（续播用） */
   seekAfterLoad: number
   /** `seekAfterLoad` 是为哪一首歌设的，防止跨歌曲误用 */
@@ -317,8 +302,6 @@ export interface AppData {
   _lastTraySyncAt: number
   /** 定时自动同步的定时器 */
   _syncTimer: ReturnType<typeof setInterval> | null
-  /** 定时器对应的「策略指纹」（有没有定时歌单 + 最小间隔），用来避免无关的配置广播反复重建定时器 */
-  _syncKey: string
   /** 片尾看门狗的心跳定时器 */
   _endWatchTimer: ReturnType<typeof setInterval> | null
   /** 换源时延迟显示缓冲提示的定时器 */
@@ -366,12 +349,6 @@ export interface AppData {
   _stallGivenUp: boolean
   /** 本地文件停滞：已经原地重载过一次（重载还卡就说明真读不动，不再重试） */
   _localStallReloaded: boolean
-  /**
-   * 「所有源都卡住」那条常驻通知当前是否还开着
-   *
-   * 它 `duration: 0`（要手动关），所以靠这个标记保证**同时只有一条**。
-   */
-  _stallNoticeOpen: boolean
   /**
    * 卡顿恢复链：当前试到第几个**备用源**（`0` = 主地址）
    *
@@ -457,6 +434,7 @@ export interface VideoElement {
   /** 停滞看门狗用：0=HAVE_NOTHING … 4=HAVE_ENOUGH_DATA */
   readonly readyState: number
   readonly paused: boolean
+  readonly ended: boolean
   readonly seeking: boolean
   /** 播放错误（null = 没有）；`code` 2=NETWORK（读不下去） 3=DECODE 4=SRC_NOT_SUPPORTED */
   readonly error: { code: number } | null

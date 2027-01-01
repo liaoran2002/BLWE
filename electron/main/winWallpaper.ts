@@ -38,8 +38,7 @@
  *    **不是** `GetParent` —— 后者对挂走的顶层窗口返回 owner，详见 `getRealParent` 的说明）。
  *    不靠「有没有抛异常」猜，而是问系统「这个窗口现在的父窗口到底是谁」。
  *    这是比错误码更可靠的正向验证。
- * 3. **失败不抛异常**，返回结构化结果，由调用方决定怎么回滚 —— 调用方必须能在
- *    「原生层可能已经挂上」的情况下无条件 `detach`。
+ * 3. 记录从哪一层挂出、挂到哪一层。执行过 SetParent 才需要回滚，回到桌面后正向校验。
  * 4. **koffi 是预编译的 N-API 包**，不需要 Rust 工具链。这正是原来那个库最大的坑：
  *    它靠 `cargo build` 现场编译，没装 cargo 的机器 `npm i` 直接失败，
  *    运行时 `require` 又抛异常被空 catch 吞掉，表现成「点了没反应」。
@@ -58,6 +57,16 @@ export interface WallpaperResult {
   /** 失败原因（成功时为 undefined） */
   reason?: string
 }
+
+/** 一次挂载的还原依据。Explorer 重建时只更新 layer，不能改写初始父窗口。 */
+export interface WallpaperAttachment {
+  originalParent: number
+  layer: number
+}
+
+type AttachResult =
+  | { ok: true; attachment: WallpaperAttachment }
+  | { ok: false; reason: string; attachment?: WallpaperAttachment }
 
 /** 让 Explorer 把壁纸层分离成独立 WorkerW 的私有消息 */
 const WM_SPAWN_WORKERW = 0x052c
@@ -128,6 +137,7 @@ interface NativeApi {
     reason?: string
   }
   setParent: (child: number, parent: number) => number
+  getDesktopWindow: () => number
   /**
    * 取窗口在窗口层级里的**真实父窗口**
    *
@@ -153,6 +163,7 @@ interface NativeApi {
    * 矩形是否正确、是不是被当成子窗口/分层窗口、以及 DWM 合成有没有开。
    */
   describeWindow: (hwnd: number) => string
+  isCovered: (hwnd: number) => boolean
   /** 让系统重画桌面壁纸（把桌面层恢复成正常状态） */
   resetWallpaper: () => void
 }
@@ -208,6 +219,7 @@ const initNative = (): void => {
       'intptr_t SendMessageTimeoutA(intptr_t hwnd, uint32 msg, uintptr_t wParam, intptr_t lParam, uint32 flags, uint32 timeout, void *out)',
     )
     const SetParentFn = user32.func('intptr_t SetParent(intptr_t child, intptr_t parent)')
+    const GetDesktopWindowFn = user32.func('intptr_t GetDesktopWindow(void)')
     /**
      * 取真实父窗口的两个 API（两个都用，互为交叉验证）
      *
@@ -327,7 +339,34 @@ const initNative = (): void => {
       return { x: buf.readInt32LE(0), y: buf.readInt32LE(4) }
     }
 
+    // 贴合时外框会超出 WorkerW，只有客户区对应实际画面。两个窗口都换算到屏幕坐标。
+    const clientBounds = (hwnd: number) => {
+      const origin = clientOrigin(hwnd)
+      const buf = Buffer.alloc(16)
+      if (!origin || !GetClientRectFn(hwnd, buf)) return null
+      const { w, h } = readRect(buf)
+      if (w <= 0 || h <= 0) return null
+      return { left: origin.x, top: origin.y, right: origin.x + w, bottom: origin.y + h }
+    }
+
+    // 可选的节能检测单独延迟绑定，失败不能影响挂载和脱离。
+    let foreground: (() => number) | undefined
+    let className: ((hwnd: number, buf: Buffer, size: number) => number) | undefined
     native = {
+      isCovered: hwnd => {
+        foreground ??= user32.func('intptr_t GetForegroundWindow(void)')
+        const top = Number(foreground())
+        if (!top || top === hwnd || !IsWindowVisibleFn(top) || IsIconicFn(top)) return false
+        className ??= user32.func('int GetClassNameW(intptr_t hwnd, _Out_ void *name, int size)')
+        const name = Buffer.alloc(512)
+        const count = className(top, name, 256)
+        if (!count || ['WorkerW', 'Progman'].includes(name.toString('utf16le', 0, count * 2))) return false
+        const cover = clientBounds(top)
+        const target = clientBounds(hwnd)
+        if (!cover || !target) return false
+        return cover.left <= target.left && cover.top <= target.top &&
+          cover.right >= target.right && cover.bottom >= target.bottom
+      },
       findWorkerW,
       findWorkerWQuiet,
       fitToParent: (child, parent) => {
@@ -360,7 +399,11 @@ const initNative = (): void => {
         }
 
         const cb = Buffer.alloc(16)
-        const c = GetClientRectFn(child, cb) ? readRect(cb) : { w: 0, h: 0 }
+        if (!GetClientRectFn(child, cb)) {
+          return { changed: false, width: p.w, height: p.h, fromWidth: 0, fromHeight: 0,
+            reason: 'GetClientRect(child) 失败' }
+        }
+        const c = readRect(cb)
 
         /**
          * ★ **`SetWindowPos` 的 `cx/cy` 是外框尺寸，不是客户区尺寸**
@@ -387,7 +430,7 @@ const initNative = (): void => {
         let padW = 0
         let padH = 0
         const wb = Buffer.alloc(16)
-        if (GetWindowRectFn(child, wb) && GetClientRectFn(child, cb)) {
+        if (GetWindowRectFn(child, wb)) {
           const w = readRectFull(wb)
           const origin = clientOrigin(child)
           if (origin) {
@@ -415,6 +458,11 @@ const initNative = (): void => {
           return { changed: false, width: p.w, height: p.h, fromWidth: c.w, fromHeight: c.h }
         }
 
+        // 量边框期间 Explorer 也可能重建，写入几何前再确认一次父窗口。
+        if (native?.getRealParent(child) !== parent) {
+          return { changed: false, width: p.w, height: p.h, fromWidth: c.w, fromHeight: c.h,
+            reason: '定位前桌面层已变化' }
+        }
         const ok = SetWindowPosFn(
           child,
           0, // 配合 SWP_NOZORDER，这个参数被忽略
@@ -434,6 +482,7 @@ const initNative = (): void => {
         }
       },
       setParent: (child, parent) => Number(SetParentFn(child, parent)),
+      getDesktopWindow: () => Number(GetDesktopWindowFn()),
       getRealParent: (hwnd) => {
         /**
          * 两个 API 都读，取「非零的那个」；不一致时以 `GetAncestor` 为准。
@@ -511,6 +560,15 @@ const initNative = (): void => {
   }
 }
 
+/** 检测失败时保留画面，不读取窗口标题或进程信息。 */
+export function isWallpaperCovered(win: BrowserWindow): boolean {
+  try {
+    return !!native && !win.isDestroyed() && native.isCovered(hwndOf(win))
+  } catch {
+    return false
+  }
+}
+
 /** 壁纸模式是否可用（koffi + Win32 是否就绪） */
 export const isWallpaperAvailable = (): boolean => {
   initNative()
@@ -523,91 +581,59 @@ export const getUnavailableReason = (): string | null => {
   return unavailableReason
 }
 
-/**
- * 把窗口挂到桌面壁纸层
- *
- * 关键：**不修改任何窗口样式**（尤其不碰 `WS_EX_LAYERED`），只做 SetParent，
- * 然后回读真实父窗口来验证。这样即使失败，窗口也只是「还在正常层」，
- * 不会停在不可见的中间态。
- */
-export const attachWallpaper = (win: BrowserWindow): WallpaperResult => {
+/** 只有执行过 SetParent 的失败才返回 attachment，供调用方继续验证和回滚。 */
+export function attachWallpaper(win: BrowserWindow, previous?: WallpaperAttachment): AttachResult {
   initNative()
-  if (!native) return { ok: false, reason: unavailableReason ?? '原生模块不可用' }
-  if (win.isDestroyed()) return { ok: false, reason: '窗口已销毁' }
-
-  const worker = native.findWorkerW()
-  if (!worker) return { ok: false, reason: '找不到桌面壁纸层（WorkerW）' }
-
-  const hwnd = hwndOf(win)
-
-  /**
-   * 挂载前后各打一行窗口状态（**只读诊断**）
-   *
-   * 为什么要这个：曾经出现过「挂上了、声音正常、但画面看不见」，而且只在虚拟机里复现。
-   * 光看「父窗口对不对」不足以判断画面能不能显示 —— 这行日志把系统眼里的可见性、
-   * 矩形、子窗口/分层窗口标志、DWM 合成状态一起打出来，一眼就能看出是哪一环不对。
-   * 物理机上只是多两行日志，行为完全不变。
-   */
-  const describe = (): string => {
-    try {
-      return native?.describeWindow(hwnd) ?? '(native 不可用)'
-    } catch {
-      return '(describe 失败)'
-    }
+  if (!native || win.isDestroyed()) {
+    return { ok: false, reason: unavailableReason ?? '窗口已销毁' }
   }
-  console.log(`[wallpaper] 挂载前: parent=${native.getRealParent(hwnd)}  ${describe()}`)
 
+  let attachment: WallpaperAttachment | undefined
   try {
-    native.setParent(hwnd, worker)
-  } catch (err) {
-    return { ok: false, reason: `SetParent 抛错: ${err instanceof Error ? err.message : String(err)}` }
-  }
-
-  /**
-   * 正向验证：问系统「这个窗口现在挂在谁下面」
-   *
-   * 比看 SetParent 的返回值/错误码可靠 —— SetParent 成功时返回的是**旧父窗口**，
-   * 顶层窗口就是 0，光看返回值会把成功误判成失败（实测 `SetLastError` 也可能是
-   * 上一次调用残留的 87，完全不能当依据）。
-   */
-  const actualParent = native.getRealParent(hwnd)
-  console.log(`[wallpaper] 挂载后: parent=${actualParent}(期望 ${worker})  ${describe()}`)
-  if (actualParent !== worker) {
-    return {
-      ok: false,
-      reason: `SetParent 没有生效（期望父窗口 ${worker}，实际 ${actualParent}）`,
+    const hwnd = hwndOf(win)
+    const parent = native.getRealParent(hwnd)
+    const originalParent = previous?.originalParent ?? parent
+    // 主窗口没有 owner。GA_PARENT 对这种顶层窗口返回桌面句柄，读到 0 不能确认成功。
+    if (!originalParent || originalParent !== native.getDesktopWindow()) {
+      return { ok: false, reason: '无法确认播放器的原始窗口层级' }
     }
+    // 重建后如果新层已经出现，可以直接使用。只有真正进入或找不到层时才请求 Explorer。
+    const layer = (previous && native.findWorkerWQuiet()) || native.findWorkerW()
+    if (!layer || layer === originalParent) {
+      return { ok: false, reason: '找不到桌面壁纸层（WorkerW）' }
+    }
+    console.log(`[wallpaper] 挂载前: parent=${parent}  ${native.describeWindow(hwnd)}`)
+    attachment = { originalParent, layer }
+    native.setParent(hwnd, layer)
+    const actual = native.getRealParent(hwnd)
+    console.log(`[wallpaper] 挂载后: parent=${actual}(期望 ${layer})  ${native.describeWindow(hwnd)}`)
+    if (actual !== layer) {
+      return { ok: false, reason: '未能挂到桌面壁纸层', attachment }
+    }
+    return { ok: true, attachment }
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err), attachment }
   }
-
-  return { ok: true }
 }
 
-/**
- * 把窗口从桌面壁纸层摘下来
- *
- * 幂等：窗口本来就不在壁纸层时直接返回成功。
- */
-export const detachWallpaper = (win: BrowserWindow): WallpaperResult => {
+/** 窗口必须回到原来的顶层。WorkerW 会消失或更换，找不到旧句柄不能证明已脱离。 */
+export function detachWallpaper(win: BrowserWindow, attachment: WallpaperAttachment): WallpaperResult {
   initNative()
-  if (!native) return { ok: false, reason: unavailableReason ?? '原生模块不可用' }
-  if (win.isDestroyed()) return { ok: false, reason: '窗口已销毁' }
-
-  const hwnd = hwndOf(win)
-
+  if (!native || win.isDestroyed()) return { ok: false, reason: unavailableReason ?? '窗口已销毁' }
   try {
-    // 传 0 = 恢复成顶层窗口（父窗口为桌面）
-    native.setParent(hwnd, 0)
+    const hwnd = hwndOf(win)
+    const desktop = native.getDesktopWindow()
+    if (!desktop || desktop !== attachment.originalParent) {
+      return { ok: false, reason: '无法确认原始桌面句柄' }
+    }
+    if (native.getRealParent(hwnd) !== desktop) native.setParent(hwnd, 0)
+    if (native.getRealParent(hwnd) !== desktop) {
+      return { ok: false, reason: '窗口尚未回到原始桌面层级' }
+    }
+    return { ok: true }
   } catch (err) {
-    return { ok: false, reason: `SetParent 抛错: ${err instanceof Error ? err.message : String(err)}` }
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) }
   }
-
-  const worker = native.findWorkerW()
-  const actualParent = native.getRealParent(hwnd)
-  if (worker && actualParent === worker) {
-    return { ok: false, reason: 'SetParent 没有摘下来（窗口仍挂在壁纸层）' }
-  }
-
-  return { ok: true }
 }
 
 /**
@@ -626,21 +652,18 @@ export const resetWallpaper = (): void => {
   }
 }
 
-/**
- * 窗口当前是否真的挂在壁纸层
- *
- * 用于 `restoreWindow()`（托盘「窗口模式」/「恢复窗口」）：不看应用自己的状态标志，
- * 直接问系统 —— 这样即使标志漂移了也能把窗口正确摘回来。
- */
-export const isAttachedToWallpaper = (win: BrowserWindow): boolean => {
+/** 托盘或退出时的只读兜底。普通窗口无需枚举全桌面，更不能发创建消息。 */
+export function readWallpaperAttachment(win: BrowserWindow): WallpaperAttachment | undefined {
   initNative()
-  if (!native || win.isDestroyed()) return false
+  if (!native || win.isDestroyed()) return
   try {
-    const worker = native.findWorkerW()
-    if (!worker) return false
-    return native.getRealParent(hwndOf(win)) === worker
+    const originalParent = native.getDesktopWindow()
+    const layer = native.getRealParent(hwndOf(win))
+    if (originalParent && layer && layer !== originalParent && layer === native.findWorkerWQuiet()) {
+      return { originalParent, layer }
+    }
   } catch {
-    return false
+    // 此处只用于没有挂载记录时的补查。
   }
 }
 
@@ -655,7 +678,7 @@ export const getWallpaperLayer = (): number => {
   }
 }
 
-/** 窗口此刻的真实父窗口句柄（顶层窗口为 0） */
+/** 窗口此刻的真实父窗口句柄。读取失败时返回 0。 */
 export const getWindowParent = (win: BrowserWindow): number => {
   initNative()
   if (!native || win.isDestroyed()) return 0
@@ -693,7 +716,7 @@ export interface WallpaperFitResult {
  *  - 这里每次都问一遍父客户区，和窗口当前客户区比，不一致才 `SetWindowPos`。
  *    所以可以放心地高频调用（守护轮询就是每秒一次），尺寸对的时候零副作用。
  */
-export const fitWallpaperWindow = (win: BrowserWindow): WallpaperFitResult => {
+export const fitWallpaperWindow = (win: BrowserWindow, layer: number): WallpaperFitResult => {
   const fail = (reason: string): WallpaperFitResult => ({
     ok: false,
     changed: false,
@@ -711,8 +734,8 @@ export const fitWallpaperWindow = (win: BrowserWindow): WallpaperFitResult => {
   try {
     const hwnd = hwndOf(win)
     const parent = native.getRealParent(hwnd)
-    if (!parent) return fail('窗口不在任何父窗口下')
-    const r = native.fitToParent(hwnd, parent)
+    if (!layer || parent !== layer) return fail('当前父窗口与壁纸层不一致')
+    const r = native.fitToParent(hwnd, layer)
     return {
       ok: !r.reason,
       changed: r.changed,

@@ -10,7 +10,6 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import electronApi from '../api/electron';
 
 import { usePlaybackStore } from './playback';
-import { useQueueStore } from './queue';
 import { useUiStore } from './ui';
 
 /** ===== state ===== */
@@ -34,7 +33,6 @@ export const sessionState = (): SessionState => ({
 /** ===== getters ===== */
 export interface SessionGetters {
   readonly playbackStore: ReturnType<typeof usePlaybackStore>;
-  readonly queueStore: ReturnType<typeof useQueueStore>;
   readonly uiStore: ReturnType<typeof useUiStore>;
 
 }
@@ -43,7 +41,6 @@ export type SessionGetterFns = { [K in keyof SessionGetters]: () => SessionGette
 
 export const sessionGetters: ThisType<SessionContext> = {
   playbackStore: () => usePlaybackStore(),
-  queueStore: () => useQueueStore(),
   uiStore: () => useUiStore(),
 
 };
@@ -97,14 +94,12 @@ export const sessionActions: ThisType<SessionContext> = {
    */
   async onLoggedIn(): Promise<void> {
     await this.loadUserInfo();
-    const bvid = this.playbackStore.currentBvid;
-    if (!bvid) return;
-    // 重新解析会换 URL，视频会重新加载，先把进度记下来
-    const resumeAt = this.playbackStore.currentTime;
-    if (resumeAt > 3) {
-      this.playbackStore.seekAfterLoad = resumeAt;
-      this.playbackStore.seekAfterLoadFor = this.queueStore.currentKey;
+    if (this.playbackStore.interruption?.reason === 'AUTH_FAILED') {
+      await this.playbackStore.retryPlayback();
+      return;
     }
+    const bvid = this.playbackStore.currentBvid;
+    if (!bvid || this.playbackStore.currentBvidIsLocal) return;
     ElMessage.success('登录成功，正在用更高清晰度重新加载当前视频');
     await this.playbackStore.playCandidate(bvid, { skipCache: true });
   },

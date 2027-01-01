@@ -221,7 +221,6 @@ import {
   parseCacheKey,
   songId,
   sourceOfSongId,
-  toCacheKey,
 } from '@common/types/playlist';
 import api from '../api/electron';
 import ManagerDialog from './ManagerDialog.vue';
@@ -422,19 +421,8 @@ export default defineComponent({
         return;
       }
       /** 正在播这一首就记住它（重排后下标全变，得按歌找回来） */
-      const playing =
-        this.queue.mode === 'mv' && this.store.currentId === record.id ? this.queue.currentKey : '';
-
       const ok = await this.store.moveSong(record.id, from, to);
-      if (!ok) return;
-
-      const latest = this.store.playlists.find((item) => item.id === record.id);
-      if (!latest || !playing) return;
-      const index = latest.songs.findIndex((song) => toCacheKey(song) === playing);
-      if (index < 0) return;
-      this.queue.songs = [...latest.songs];
-      this.queue.currentIndex = index;
-      await api.savePlaybackProgress({ kind: 'mv', id: record.id, index });
+      if (ok && this.isPlayingPlaylist(record.id)) await this.queue.reloadCurrentPlaylistSongs();
     },
     // #endregion
 
@@ -695,7 +683,6 @@ export default defineComponent({
           });
           ElMessage.success(`歌单《${finalName}》已添加`);
           this.selectedId = created.id;
-          void this.queue.onPlaylistSwitch(created.id);
         }
         this.editing = false;
         this.editingId = '';
@@ -718,6 +705,9 @@ export default defineComponent({
     async runSync(ids: string[]) {
       try {
         const results = await this.store.sync(ids);
+        if (results.some((r) => r.ok && this.isPlayingPlaylist(r.id))) {
+          await this.queue.reloadCurrentPlaylistSongs();
+        }
         const failed = results.filter((r) => !r.ok);
         const okList = results.filter((r) => r.ok);
         if (okList.length > 0) {
@@ -735,6 +725,10 @@ export default defineComponent({
       }
     },
     async setCurrent(item: PlaylistRecord) {
+      if (!item.songs.length) {
+        ElMessage.info('歌单为空，请先添加歌曲');
+        return;
+      }
       /**
        * 写盘可能失败（磁盘满 / 被杀软占用），而 `store.setCurrent` 内部会 `await persist()`：
        * 不接住就是一个未处理的 rejection —— 用户还会先看到「已切换为《X》」的假成功。
@@ -773,7 +767,6 @@ export default defineComponent({
       }
       // 删掉的正好是当前歌单 -> 外面得换歌继续放；删的是别的歌单则只刷新，别打断正在听的
       if (wasCurrent) void this.queue.onPlaylistSwitch(this.store.currentId);
-      else void this.queue.reloadCurrentPlaylistSongs();
     },
     /** 点歌单里的某首歌：切到该歌单并播放**这一条** */
     async play(index: number) {

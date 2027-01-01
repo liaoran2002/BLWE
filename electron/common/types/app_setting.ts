@@ -15,6 +15,10 @@ export interface AppSetting {
   // #region common
   /** 是否以桌面壁纸模式启动（等价于命令行 --wallpaper-mode） */
   'common.wallpaperMode': boolean
+  /** 壁纸被全屏窗口完全覆盖或锁屏时，仅播放音频 */
+  'common.wallpaperPowerSave': boolean
+  /** 使用电池时，即使桌面可见也暂停壁纸画面 */
+  'common.wallpaperBatteryAudio': boolean
   /**
    * 开机自动启动
    *

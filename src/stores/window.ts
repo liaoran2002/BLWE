@@ -265,6 +265,7 @@ export const windowActions: ThisType<WindowContext> = {
    */
   anyDialogOpen(): boolean {
     return (
+      this.playbackStore.interruption?.open === true ||
       this.uiStore.listType !== 'none' ||
       this.uiStore.playlistManagerVisible ||
       this.uiStore.settingsVisible ||
@@ -277,7 +278,7 @@ export const windowActions: ThisType<WindowContext> = {
     if (e.target instanceof HTMLElement) {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
     }
-    if (this.wallpaperEnabled) return;
+    if (this.wallpaperEnabled || this.playbackStore.interruption?.open) return;
   
     switch (e.code) {
       case 'Space':

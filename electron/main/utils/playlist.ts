@@ -715,7 +715,7 @@ export const appendSongToPlaylist = (
     target.updatedAt = Date.now()
     savePlaylists({ playlists: data.playlists, currentId: target.id })
     /** 位置是**播放状态**，写 `playback_state`，不写歌单本身（见那张表的注释） */
-    saveProgress({ kind: 'mv', id: target.id, index: existingIndex })
+    saveProgress({ kind: 'mv', id: target.id, index: existingIndex, itemId: songId(target.songs[existingIndex]), bvid: '' })
     return {
       record: getPlaylists().playlists.find((p) => p.id === target.id) ?? target,
       index: existingIndex,
@@ -728,7 +728,7 @@ export const appendSongToPlaylist = (
   const nextIndex = target.songs.length - 1
   target.updatedAt = Date.now()
   const saved = savePlaylists({ playlists: data.playlists, currentId: target.id })
-  saveProgress({ kind: 'mv', id: target.id, index: nextIndex })
+  saveProgress({ kind: 'mv', id: target.id, index: nextIndex, itemId: id, bvid: '' })
   return {
     record: saved.playlists.find((p) => p.id === target.id) ?? target,
     index: nextIndex,

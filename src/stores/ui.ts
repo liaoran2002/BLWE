@@ -4,11 +4,10 @@
  * 状态与动作都只属于这一个业务域；跨域访问通过 getters 里那几个 `xxxStore`
  * 指针拿到别的 store 实例（惰性求值，所以模块之间可以互相 import 而不成环）。
  */
+import { withRequestTimeout, IPC_TIMEOUT_MS } from '@common/requestTimeout';
 import { defineStore } from 'pinia';
-import { keyOf } from '../types/playItem';
 import type { PlayItem } from '../types/playItem';
-import type { VideoListItem } from '@common/types/playlist';
-import type { ListType, AppData } from '../types/app';
+import type { ListType, AppData, BiliVideo } from '../types/app';
 import { ElMessage, ElNotification } from 'element-plus';
 import electronApi from '../api/electron';
 import type { ParsedVideoInfo } from '@common/types/ipc';
@@ -17,13 +16,12 @@ import { QUALITY_COOLDOWN_MS, NET_BUSY_HINT_MS } from './constants';
 import { usePlaybackStore } from './playback';
 import { usePlaylistStore } from './playlists';
 import { useQueueStore } from './queue';
-import { useSessionStore } from './session';
 import { useVideoListStore } from './videoLists';
 
 /** ===== state ===== */
 export type UiState = Pick<
   AppData,
-  'listType' | 'playlistManagerVisible' | 'videoListVisible' | 'browseVideoListId' | 'ovSongs' | '_emptyNotified' | 'settingsVisible' | 'aboutVisible' | 'addVideoVisible' | '_netBusyCount' | '_qualityCooldownUntil' | '_qualityCooldownTimer' | '_lastNetBusyHintAt'
+  'listType' | 'playlistManagerVisible' | 'videoListVisible' | 'browseVideoListId' | '_emptyNotified' | 'settingsVisible' | 'aboutVisible' | 'addVideoVisible' | '_netBusyCount' | '_qualityCooldownUntil' | '_qualityCooldownTimer' | '_lastNetBusyHintAt'
 >;
 
 export const uiState = (): UiState => ({
@@ -37,9 +35,6 @@ export const uiState = (): UiState => ({
 
   /** 视频管理页当前浏览的列表（≠ 正在播的那个） */
   browseVideoListId: '',
-
-  /** 视频管理页当前浏览列表的条目 */
-  ovSongs: [] as VideoListItem[],
 
   /** 空库提示只弹一次 */
   _emptyNotified: false,
@@ -92,16 +87,11 @@ export interface UiGetters {
   readonly playbackStore: ReturnType<typeof usePlaybackStore>;
   readonly playlistsStore: ReturnType<typeof usePlaylistStore>;
   readonly queueStore: ReturnType<typeof useQueueStore>;
-  readonly sessionStore: ReturnType<typeof useSessionStore>;
   readonly videoListsStore: ReturnType<typeof useVideoListStore>;
   readonly netBusy: boolean;
   readonly qualityBusy: boolean;
-  readonly browseSongs: PlayItem[];
-  readonly browseName: string;
-  readonly browseIndex: number;
-  readonly panelIsBrowse: boolean;
   readonly panelTitle: string;
-  readonly panelList: PlayItem[];
+  readonly panelList: (PlayItem | BiliVideo)[];
   readonly panelIndex: number;
 }
 
@@ -111,7 +101,6 @@ export const uiGetters: ThisType<UiContext> = {
   playbackStore: () => usePlaybackStore(),
   playlistsStore: () => usePlaylistStore(),
   queueStore: () => useQueueStore(),
-  sessionStore: () => useSessionStore(),
   videoListsStore: () => useVideoListStore(),
   /*
    * `tagBonusConfig`（关键词加权表）也已搬走 —— 它唯一的用途是喂给
@@ -147,71 +136,17 @@ export const uiGetters: ThisType<UiContext> = {
     return this.netBusy || Date.now() < this._qualityCooldownUntil;
   },
 
-  /**
-   * 列表面板在看的那份条目（可能 ≠ 播放队列：切模式时播放不打断）
-   *
-   * OV 是视频条目（原样的 `VideoListItem`），MV 是歌单曲目 —— 所以是联合类型。
-   */
-  browseSongs(): PlayItem[] {
-    if (this.queueStore.mode === 'ov') return this.ovSongs;
-    return this.playlistsStore.current?.songs ?? [];
-  },
-
-  /** 列表面板标题 */
-  browseName(): string {
-    if (this.queueStore.mode === 'ov') {
-      return this.videoListsStore.find(this.browseVideoListId)?.name ?? '';
-    }
-    return this.playlistsStore.current?.name ?? '';
-  },
-
-  /**
-   * 播放项在「正在看的列表」里的下标（-1 = 不在其中，就不高亮）
-   *
-   * 切模式后播放的是另一边的条目，此时不该在列表里点亮任何一行 ——
-   * 拿 `currentIndex` 直接当高亮用的后果是「在 MV 列表里点亮了第 3 首，
-   * 而实际在播的是 OV 的第 3 条」。
-   */
-  browseIndex(): number {
-    const current = this.queueStore.currentItem;
-    if (!current) return -1;
-    /** 视频是 `bv:<bvid>`、歌是 `歌名-歌手` —— 拼法收在 `cacheKeyOf()` 里 */
-    const key = keyOf(current);
-    return this.browseSongs.findIndex((item) => keyOf(item) === key);
-  },
-
-  /**
-   * 列表面板装的是「当前这一列」，还是「当前这条的备选」
-   *
-   *  | 面板 | 工作区 | 里面是什么 |
-   *  | --- | --- | --- |
-   *  | `songList`  | MV | 当前歌单的曲目 → **这一列** |
-   *  | `videoList` | OV | 当前合集 / 收藏夹的条目 → **这一列** |
-   *  | `videoList` | MV | 这首歌的某站搜索结果 → **备选** |
-   *
-   * 两个 `videoList` 装的东西确实不同（一个是一整个合集，一个是同一首歌的几个版本），
-   * 但对外都是「一行一个视频」，所以**面板名不变，只在这里落一次来源** ——
-   * 这是 OV / MV 唯一消不掉的差别，收在这一处，别再散回模板和子组件。
-   */
-  panelIsBrowse(): boolean {
-    return this.listType === 'songList' || this.queueStore.mode === 'ov';
-  },
-
-  /** 面板标题：看一整列时用列表名，看备选时用当前这条的名字 */
+  // 管理页只记住浏览位置。控制栏始终操作在播队列或当前歌曲的候选。
   panelTitle(): string {
-    return this.panelIsBrowse ? this.browseName : this.queueStore.songDisplayName;
+    return this.listType === 'versions' ? this.queueStore.songDisplayName : this.queueStore.listName;
   },
-
-  /** 面板数据 */
-  panelList(): PlayItem[] {
-    // videoList 是搜索/收藏接口回的裸视频条目，形状上就是 VideoListItem
-    return this.panelIsBrowse ? this.browseSongs : (this.queueStore.videoList as unknown as PlayItem[]);
+  panelList(): (PlayItem | BiliVideo)[] {
+    if (this.listType === 'versions') return this.queueStore.videoList;
+    return this.queueStore.songs;
   },
-
-  /** 面板里高亮哪一行（-1 = 不在其中，不高亮） */
   panelIndex(): number {
-    return this.panelIsBrowse ? this.browseIndex : this.queueStore.currentVideoIndex;
-  }
+    return this.listType === 'versions' ? this.queueStore.currentVideoIndex : this.queueStore.currentIndex;
+  },
 };
 
 /** ===== actions ===== */
@@ -220,19 +155,14 @@ export interface UiActions {
   showList(event: ListType): void;
   openManager(page?: 'mv' | 'ov'): Promise<void>;
   closeManagers(): void;
-  loadBrowseList(): Promise<void>;
-  onVideoListBrowse(id: string): Promise<void>;
-  refreshBrowseAfterEdit(): Promise<void>;
   isLibraryEmpty(): boolean;
   notifyEmptyLibrary(): void;
   onAddVideo(info: ParsedVideoInfo): Promise<void>;
   beginNet(): void;
   endNet(): void;
-  withNet<T>(fn: () => Promise<T>): Promise<T>;
+  withNet<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T>;
   startQualityCooldown(): void;
   notifyNetBusy(): void;
-  notifyFilteredEmpty(songName: string): void;
-  notifySearchEmpty(songName: string): void;
 }
 
 export type UiContext = UiState & UiGetters & UiActions;
@@ -268,7 +198,8 @@ export const uiActions: ThisType<UiContext> = {
   },
 
   showList(event: ListType): void {
-    this.listType = this.listType == event ? 'none' : event;
+    if (event === 'versions' && this.queueStore.mode !== 'mv') return;
+    this.listType = this.listType === event ? 'none' : event;
   },
 
   /**
@@ -285,72 +216,12 @@ export const uiActions: ThisType<UiContext> = {
     const target = page ?? this.queueStore.mode;
     this.playlistManagerVisible = target === 'mv';
     this.videoListVisible = target === 'ov';
-    /** 弹窗里要看的那份列表按需重读一次（条目可能在别处增删过） */
-    if (target === 'ov') await this.loadBrowseList();
   },
 
   /** 关掉两个管理弹窗（拖入导入前调用：弹窗挡着，用户看不到画面） */
   closeManagers(): void {
     this.playlistManagerVisible = false;
     this.videoListVisible = false;
-  },
-
-  /**
-   * 载入「视频管理页正在看的那个列表」的条目
-   *
-   * 优先用上次选中的；它被删了/从没选过就退回「正在播的列表」，再退回第一个。
-   * 纯读库，不联网。
-   */
-  async loadBrowseList(): Promise<void> {
-    if (this.videoListsStore.lists.length === 0) {
-      this.browseVideoListId = '';
-      this.ovSongs = [];
-      return;
-    }
-    const exists = this.videoListsStore.find(this.browseVideoListId);
-    if (!exists) {
-      this.browseVideoListId =
-        this.videoListsStore.activeId || this.videoListsStore.lists[0]?.id || '';
-    }
-    if (!this.browseVideoListId) {
-      this.ovSongs = [];
-      return;
-    }
-    try {
-      this.ovSongs = await this.videoListsStore.items(this.browseVideoListId);
-    } catch (err) {
-      console.warn('[videolist] 读取列表条目失败', err);
-      this.ovSongs = [];
-    }
-  },
-
-  /** 视频管理页左侧选中了另一个列表（只换浏览，不动播放） */
-  async onVideoListBrowse(id: string): Promise<void> {
-    this.browseVideoListId = id;
-    await this.loadBrowseList();
-  },
-
-  /**
-   * 视频管理的条目被改过（加/删/收藏/重命名/同步）后重新对齐界面
-   *
-   * 关键在**置顶会重排**：收藏或手动加一条会把它挪到最前，全体下标 +1。
-   * 只重读列表不重算下标的话，正在播的那条在 `songs` 里就换了位置 ——
-   * 用户点一下「下一个视频」会跳到意料之外的一条。
-   */
-  async refreshBrowseAfterEdit(): Promise<void> {
-    await this.loadBrowseList();
-    if (this.queueStore.mode !== 'ov') return;
-    if (!this.videoListsStore.activeId ||
-        this.videoListsStore.activeId !== this.browseVideoListId) {
-      return;
-    }
-    const bvid = this.queueStore.songs[this.queueStore.currentIndex]?.bvid;
-    const index = bvid ? this.ovSongs.findIndex((song) => song.bvid === bvid) : -1;
-    this.queueStore.songs = this.ovSongs;
-    if (index >= 0) this.queueStore.currentIndex = index;
-    // 顺序变了：随机表与预热槽位都按下标算，必须一起作废
-    this.playbackStore.resetRandomList();
-    this.playbackStore.clearAllWarm();
   },
 
   /**
@@ -395,7 +266,7 @@ export const uiActions: ThisType<UiContext> = {
 
   /** 「添加视频」确认：加进候选列表并收藏（收藏 = 排在最前面） */
   async onAddVideo(info: ParsedVideoInfo): Promise<void> {
-    if (!this.queueStore.currentKey) return;
+    if (!this.queueStore.currentKey || this.queueStore.mode !== 'mv') return;
     const songName = this.queueStore.currentKey;
     if (!this.queueStore.videoList.some((v) => v.bvid === info.bvid)) {
       this.queueStore.videoList = [
@@ -409,6 +280,7 @@ export const uiActions: ThisType<UiContext> = {
         ...this.queueStore.videoList,
       ];
     }
+    this.queueStore.videoListKeyword = songName;
     try {
       /**
        * 走 `setFavorite` 而不是新增一个「加视频」接口：
@@ -417,6 +289,7 @@ export const uiActions: ThisType<UiContext> = {
        * 并把它挪到第一位 —— 与收藏完全同一条路径，不需要另写一套。
        */
       const { favorites } = await this.withNet(() => electronApi.setFavorite(songName, info.bvid, true));
+      if (this.queueStore.currentKey !== songName || this.queueStore.mode !== 'mv') return;
       const favSet = new Set(favorites);
       this.queueStore.videoList = this.queueStore.videoList.map((v) => ({
         ...v,
@@ -478,10 +351,10 @@ export const uiActions: ThisType<UiContext> = {
    *
    * 泛型保留原返回值类型（`electronApi` 那些方法的返回值形状不变）。
    */
-  async withNet<T>(fn: () => Promise<T>): Promise<T> {
+  async withNet<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     this.beginNet();
     try {
-      return await fn();
+      return await withRequestTimeout(fn, IPC_TIMEOUT_MS, signal);
     } finally {
       this.endNet();
     }
@@ -533,57 +406,6 @@ export const uiActions: ThisType<UiContext> = {
      */
     ElMessage.info('正在加载中，请稍候……');
   },
-
-  /**
-   * **结果被过滤规则全部挡掉**时的提示
-   *
-   * 和 `notifySearchEmpty`（搜索真失败）是两件事，所以提示也要分开：
-   * 这里搜索是成功的，问题出在**过滤规则太严**，解决办法是去设置里放宽。
-   * 说成「网络有问题」会让用户白折腾半天。
-   */
-  notifyFilteredEmpty(songName: string): void {
-    ElNotification({
-      title: `《${songName}》的结果都被过滤掉了`,
-      message:
-        '搜索是成功的，但结果都不符合当前的过滤规则（标题不含歌名 / 时长差太多 / 命中过滤关键词）。' +
-        '可以去「设置 → 搜索」里放宽时长容差或删掉一些过滤关键词。',
-      type: 'warning',
-      duration: 9000,
-    });
-  },
-
-  /**
-   * 搜索没结果时的提示
-   *
-   * 分两种情况说，因为**解决办法完全不同**：
-   *  - 未登录：提示去登录（登录后能搜到的确实更多）；
-   *  - 已登录：更可能是本机网络 / 代理的问题，提示检查网络。
-   *
-   * ⚠️ 文案里**不要提「重试了几次」**（现在的代码根本不重试，
-   * 说重试过是假话）；也**不要描述某站的返回机制**
-   * （「只返回部分结果」这种说法把内部行为写在用户屏幕上，没必要）——
-   * 只说「登录后通常能找到」就够了。
-   *
-   * 用 `$notify`（右上角浮层）而不是 `$message`（一闪而过的 toast）：
-   * 这两句话都带操作指引，用户需要时间读，而且要点右上角头像去登录。
-   */
-  notifySearchEmpty(songName: string): void {
-    if (!this.sessionStore.isLoggedIn) {
-      ElNotification({
-        title: `《${songName}》没有找到视频`,
-        message: '登录后再试一次，通常就能找到了。点右上角头像登录。',
-        type: 'warning',
-        duration: 8000,
-      });
-      return;
-    }
-    ElNotification({
-      title: `《${songName}》没有找到视频`,
-      message: '请检查一下网络连接（或代理 / VPN）是否正常，稍后再试。',
-      type: 'error',
-      duration: 8000,
-    });
-  }
 };
 
 export const useUiStore = defineStore<

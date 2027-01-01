@@ -5,7 +5,8 @@
  * 指针拿到别的 store 实例（惰性求值，所以模块之间可以互相 import 而不成环）。
  */
 import { defineStore } from 'pinia';
-import type { SyncResult } from '@common/types/playlist';
+import { songId, type SyncResult } from '@common/types/playlist';
+import type { PlaybackProgress } from '@common/types/playback';
 import type { AppData } from '../types/app';
 import { ElMessage } from 'element-plus';
 import electronApi from '../api/electron';
@@ -21,9 +22,12 @@ import { useSleepStore } from './sleep';
 import { useVideoListStore } from './videoLists';
 
 /** ===== state ===== */
-export type SystemState = Pick<
+export type SystemState = {
+  _pendingProgressKey: string;
+  _progressRequest: number;
+} & Pick<
   AppData,
-  'removeTrayPlayControl' | 'removeTrayPrev' | 'removeTrayNext' | 'removeTrayToggleMode' | 'removeTrayShowPlaylist' | 'removeTrayShowSleepTimer' | 'removeTrayShowLogoutConfirm' | 'removeTrayUnlock' | 'removeTraySeek' | 'removeTrayVolume' | 'removeTrayToggleMute' | 'removeTrayMenuListener' | 'removeUpdateAvailable' | '_lastPersistAt' | '_lastProgressKey' | '_lastMediaPosAt' | '_lastTaskbarKey' | '_lastTraySyncAt' | '_syncTimer' | '_syncKey'
+  'removeTrayPlayControl' | 'removeTrayPrev' | 'removeTrayNext' | 'removeTrayToggleMode' | 'removeTrayShowPlaylist' | 'removeTrayShowSleepTimer' | 'removeTrayShowLogoutConfirm' | 'removeTrayUnlock' | 'removeTraySeek' | 'removeTrayVolume' | 'removeTrayToggleMute' | 'removeTrayMenuListener' | 'removeUpdateAvailable' | '_lastPersistAt' | '_lastProgressKey' | '_lastMediaPosAt' | '_lastTaskbarKey' | '_lastTraySyncAt' | '_syncTimer'
 >;
 
 export const systemState = (): SystemState => ({
@@ -58,8 +62,10 @@ export const systemState = (): SystemState => ({
   /** 上次写入播放进度的时间戳（节流用） */
   _lastPersistAt: 0,
 
-  /** 上次写库的「源 + 下标」组合；没变就不写（秒数走另一个小文件） */
+  /** 只有当前请求成功才更新去重键，写失败由下一次进度上报重试。 */
   _lastProgressKey: '',
+  _pendingProgressKey: '',
+  _progressRequest: 0,
 
   /** 上次同步 SMTC 进度的时间戳（节流用） */
   _lastMediaPosAt: 0,
@@ -72,9 +78,6 @@ export const systemState = (): SystemState => ({
 
   /** 定时自动同步的定时器 */
   _syncTimer: null as ReturnType<typeof setInterval> | null,
-
-  /** 定时器对应的「策略指纹」，用来避免被无关的配置广播反复重建 */
-  _syncKey: '',
 });
 
 /** ===== getters ===== */
@@ -122,6 +125,20 @@ export interface SystemActions {
 
 export type SystemContext = SystemState & SystemGetters & SystemActions;
 
+function currentProgress(store: SystemContext): PlaybackProgress | null {
+  const queue = store.queueStore;
+  const item = queue.currentItem;
+  const kind = queue.mode;
+  const id = kind === 'ov' ? store.videoListsStore.activeId : store.playlistsStore.currentId;
+  if (!id || !item) return null;
+  const player = store.playbackStore;
+  const itemId = isSongItem(item) ? songId(item) : item.bvid;
+  const bvid = isSongItem(item)
+    ? (player._rememberOnLoad || player.engine?.stream?.temporary ? '' : player.currentBvid)
+    : item.bvid;
+  return { kind, id, index: queue.currentIndex, itemId, bvid };
+}
+
 export const systemActions: ThisType<SystemContext> = {
   /**
    * 启动时按各自策略自动同步（歌单 + 视频列表）
@@ -158,7 +175,17 @@ export const systemActions: ThisType<SystemContext> = {
     if (!results || results.length === 0) return;
     const failed = results.filter((r) => !r.ok);
     const okList = results.filter((r) => r.ok);
-    const changed = okList.filter((r) => (r.added ?? 0) > 0 || (r.removed ?? 0) > 0);
+    const queue = this.queueStore;
+    const music = queue.mode === 'mv' ? this.playlistsStore.current : null;
+    const activeId = queue.mode === 'ov' ? this.videoListsStore.activeId : music?.id;
+    // 平台可能只重排了同一批歌曲，增删计数仍然都是零。
+    const reordered = music && okList.some(r => r.id === music.id) &&
+      (music.songs.length !== queue.songs.length || music.songs.some((song, i) => {
+        const old = queue.songs[i];
+        return !isSongItem(old) || songId(old) !== songId(song);
+      }));
+    const changed = okList.filter((r) => (r.added ?? 0) > 0 || (r.removed ?? 0) > 0 ||
+      (r.id === activeId && reordered));
   
     if (okList.length > 0) {
       if (changed.length === 0 && silentWhenUnchanged) {
@@ -166,7 +193,7 @@ export const systemActions: ThisType<SystemContext> = {
         console.log(`[sync] ${label}：${okList.length} 个歌单无变化`);
       } else {
         const detail = changed
-          .map((r) => `${r.name} +${r.added ?? 0}/-${r.removed ?? 0}`)
+          .map((r) => r.added || r.removed ? `${r.name} +${r.added ?? 0}/-${r.removed ?? 0}` : `${r.name} 顺序已更新`)
           .join('，');
         ElMessage.success(
           `${label}完成 ${okList.length} 个` + (detail ? `（${detail}）` : '，无变化'),
@@ -177,7 +204,7 @@ export const systemActions: ThisType<SystemContext> = {
       ElMessage.warning(`${r.name} ${label}失败：${r.error ?? '未知错误'}`);
     }
     // 曲目列表变了：重载当前播放列表，保证播放的不是过期数据
-    if (changed.length > 0 && this.queueStore.songs.length > 0) {
+    if (this.queueStore.songs.length && changed.some((result) => result.id === activeId)) {
       await this.queueStore.reloadCurrentPlaylistSongs();
     }
   },
@@ -343,51 +370,33 @@ export const systemActions: ThisType<SystemContext> = {
     }
   },
 
-  /**
-   * 记一次播放进度（视频列表 / 歌单**共用的唯一写入口**）
-   *
-   * 写的是 `playback_state` 那一行（`source_kind` + `source_id` + `source_index`），
-   * 秒数不在这里（见 `savePosition`）。列表自己不再存位置 —— 那就没有
-   * 「整份覆盖把位置冲回旧值」这条路了。
-   *
-   * **不写 setting**。「上次播到哪」是运行时状态，不是用户偏好 —— 以前秒数存
-   * `player.resumeTime`（全局一个值，换来源就串）、视频列表 id 存
-   * `player.activeVideoListId`（会落盘），而当前歌单只存在主进程内存里，
-   * 于是视频能续播、歌单永远回到第一个歌单。现在统一成这一条。
-   */
   saveProgress(): void {
-    const kind = this.queueStore.mode;
-    const id =
-      kind === 'ov' ? this.videoListsStore.activeId : (this.playlistsStore.currentId ?? '');
-    /**
-     * 没有可写目标就跳过
-     *
-     * 典型场景：视频列表被删了、视频还在放（`activeId` 已清空）。这时候强行写一条
-     * 空记录，下次启动反而什么都恢复不了；保留上一次的有效记录更接近用户预期。
-     */
-    if (!id) return;
-    /**
-     * **只在「切到哪一条」变了时才写库**
-     *
-     * 秒数不进库（那是每秒都在变的当前播放位置，走 `savePosition` 的小文件），
-     * 所以这里只剩「源 + 下标」——它在一首歌的时间里是不变的，
-     * 换句话说：一次播放全程只写一次。
-     */
-    const index = this.queueStore.currentIndex;
-    const key = `${kind}:${id}:${index}`;
-    if (key === this._lastProgressKey) return;
-    this._lastProgressKey = key;
-    void electronApi.savePlaybackProgress({ kind, id, index });
+    const progress = currentProgress(this);
+    const key = progress ? JSON.stringify(progress) : '';
+    if (key && (key === this._pendingProgressKey || key === this._lastProgressKey)) return;
+    // A → B → A 时，即使 B 尚未回包，也必须重新写 A。
+    const request = ++this._progressRequest;
+    this._lastProgressKey = '';
+    this._pendingProgressKey = key;
+    if (!progress) return;
+    void electronApi.savePlaybackProgress(progress).then(() => {
+      if (request === this._progressRequest) this._lastProgressKey = key;
+    }).catch(() => {
+      if (request === this._progressRequest) console.warn('[playback] 保存播放条目失败，稍后重试');
+    }).finally(() => {
+      if (request === this._progressRequest) this._pendingProgressKey = '';
+    });
   },
 
-  /**
-   * 记「播到第几秒」（每秒一次）
-   *
-   * 写的是 `userData/last_position` 那个几字节的文件，**不碰数据库** ——
-   * 它是一条全局的当前播放位置，换列表就该被覆盖，没必要按列表各存一份。
-   */
   savePosition(): void {
-    void electronApi.savePlaybackPosition(Math.floor(this.playbackStore.currentTime || 0));
+    const player = this.playbackStore;
+    const progress = currentProgress(this);
+    if (!progress?.bvid || progress.bvid !== player.currentBvid || player._awaitingFrame ||
+        player.engine?.stream?.temporary) return;
+    const position = player.interruption?.at ?? (player.seekAfterLoad || player.currentTime);
+    const { kind, id, itemId, bvid } = progress;
+    void electronApi.savePlaybackPosition({ kind, id, itemId, bvid, seconds: Math.floor(position || 0) })
+      .catch(() => console.warn('[playback] 保存播放秒数失败'));
   },
 
   /**
@@ -401,8 +410,8 @@ export const systemActions: ThisType<SystemContext> = {
     const now = Date.now();
     if (now - this._lastPersistAt < 1000) return;
     this._lastPersistAt = now;
-    this.savePosition();
     this.saveProgress();
+    this.savePosition();
   },
 
   /** 节流同步系统媒体控件的进度（每秒调用太频繁） */
@@ -446,6 +455,7 @@ export const systemActions: ThisType<SystemContext> = {
       .join(' - ');
     electronApi.trayUpdateState({
       paused: this.playbackStore.paused,
+      pauseReason: this.playbackStore.interruption?.reason ?? null,
       // 托盘契约用字符串枚举的循环模式（与持久化的 player.loopMode 一致）
       loopMode: PLAY_LOOP_MODES[this.queueStore.currentMode] || 'listLoop',
       title,

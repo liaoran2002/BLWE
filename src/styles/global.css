@@ -147,3 +147,8 @@ textarea,
 .wm-hidden {
   display: none !important;
 }
+
+/* 确认框和浮层可能挂在 body 下。只隐藏，回到窗口后仍由用户决定是否执行。 */
+body:has(#app.wallpaper-mode) :is(.el-overlay, .el-popper, .drop-overlay) {
+  display: none !important;
+}

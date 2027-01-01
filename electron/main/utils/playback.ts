@@ -24,182 +24,153 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
-import type { PlaybackProgress, PlaybackSource, PlaybackSourceKind } from '@common/types/playback'
+import type { PlaybackPosition, PlaybackProgress, PlaybackSource, PlaybackSourceKind } from '@common/types/playback'
+import { joinCacheKey } from '@common/types/playlist'
 import { getDb } from './db'
 
-interface PlaybackStateRow {
-  source_kind: string | null
+interface StateRow {
+  source_kind: PlaybackSourceKind | null
   source_id: string | null
   source_index: number
+  updated_at: number
 }
 
-/** 没在播任何东西时的返回值 */
 const EMPTY: PlaybackSource = { kind: '', id: '', index: 0, seconds: 0 }
+const positionPath = (): string => path.join(app.getPath('userData'), 'last_position')
 
-/**
- * 记录播放秒数的文件（**故意不带后缀**）
- *
- * 内容就是一行数字，人眼看着也知道是什么；带 `.json` 会让人以为里面有结构。
- */
-const POSITION_FILE = 'last_position'
+// updated_at 是该播放条目的写入批次。切换条目时严格递增，即使毫秒相同或系统时间回拨。
+// 重排、同一列表转本地保留批次。无需修改库结构，也不必在切换时同步清除旧文件。
+type StoredPosition = PlaybackPosition & { revision: number }
+let active: StoredPosition | null = null
 
-const positionPath = (): string => path.join(app.getPath('userData'), POSITION_FILE)
+function readState(): StateRow | undefined {
+  return getDb().prepare('SELECT * FROM playback_state WHERE id = 1').get() as StateRow | undefined
+}
 
-/**
- * 读上次播到第几秒
- *
- * 文件不存在 / 内容不是数字 / 读失败都返回 0（从头播），不抛错 ——
- * 这只是个「续播到哪」的提示值，读不到不该影响启动。
- */
-export const getLastPosition = (): number => {
+function readPosition(row: StateRow): StoredPosition | null {
   try {
-    const value = Number(fs.readFileSync(positionPath(), 'utf8').trim())
-    return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
+    const value = JSON.parse(fs.readFileSync(positionPath(), 'utf8')) as StoredPosition
+    // 旧版只有一个数字，无法确认它属于哪个条目。保留库里的下标，下次有效上报自动升级。
+    if (!value || value.revision !== row.updated_at || value.kind !== row.source_kind ||
+        value.id !== row.source_id || !value.itemId || !value.bvid ||
+        !Number.isSafeInteger(value.seconds) || value.seconds < 0) return null
+    return value
   } catch {
-    return 0
+    return null
   }
 }
 
-/**
- * 写「播到第几秒」（每秒一次）
- *
- * 先写 `.tmp` 再 rename：进程在写一半时被杀，留下的也只会是完整内容
- * （rename 在同一分区上是原子的）。几字节的写不 fsync，掉电丢了最多回退几秒。
- */
-export const saveLastPosition = (seconds: number): void => {
-  const value = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0
+function writePosition(position: StoredPosition): void {
   try {
     const file = positionPath()
-    const tmp = `${file}.tmp`
-    fs.writeFileSync(tmp, String(value), 'utf8')
+    const tmp = file + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify(position), 'utf8')
     fs.renameSync(tmp, file)
-  } catch (err) {
-    console.warn('[playback] 记录播放秒数失败:', err)
+  } catch {
+    console.warn('[playback] 记录播放秒数失败')
   }
 }
 
-/**
- * 读「上次在播的是哪条线的哪个列表的第几条」+ 秒数
- *
- * 秒数来自小文件，和库里的记录拼在一起返回 —— 续播时调一次
- * `getPlaybackSource()` 就能拿全「回到哪个列表的第几条的第几秒」。
- */
+/** 每秒只写文件。仅接受已成功写库、且版本已经确认的那一条。 */
+export const saveLastPosition = (position: PlaybackPosition): void => {
+  if (!active || !position.bvid || active.kind !== position.kind || active.id !== position.id ||
+      active.itemId !== position.itemId || active.bvid !== position.bvid) return
+  active.seconds = Number.isFinite(position.seconds) ? Math.max(0, Math.floor(position.seconds)) : 0
+  writePosition(active)
+}
+
+/** ord 可能有空号，必须按列表显示顺序取第 index 项。 */
+function itemAt(kind: PlaybackSourceKind, id: string, index: number) {
+  const db = getDb()
+  if (kind === 'ov') {
+    const item = db.prepare(
+      'SELECT bvid FROM videolist_items WHERE list_id = ? ORDER BY ord LIMIT 1 OFFSET ?',
+    ).get(id, index) as { bvid: string } | undefined
+    return item && { itemId: item.bvid, bvid: item.bvid }
+  }
+  const song = db.prepare(
+    `SELECT s.id, s.name, s.singer FROM playlist_songs p JOIN songs s ON s.id = p.song_id
+      WHERE p.playlist_id = ? ORDER BY p.ord LIMIT 1 OFFSET ?`,
+  ).get(id, index) as { id: string; name: string; singer: string } | undefined
+  if (!song) return
+  const meta = db.prepare('SELECT selected_bvid FROM song_meta WHERE search_key = ?')
+    .get(joinCacheKey(song.name, song.singer)) as { selected_bvid: string | null } | undefined
+  return { itemId: song.id, bvid: meta?.selected_bvid }
+}
+
 export const getPlaybackSource = (): PlaybackSource => {
-  const seconds = getLastPosition()
   try {
-    const row = getDb()
-      .prepare(`SELECT source_kind, source_id, source_index FROM playback_state WHERE id = 1`)
-      .get() as PlaybackStateRow | undefined
-    if (!row || !row.source_kind || !row.source_id) return { ...EMPTY, seconds }
-    return {
-      kind: row.source_kind === 'ov' ? 'ov' : 'mv',
-      id: row.source_id,
-      index: Math.max(0, Math.floor(row.source_index) || 0),
-      seconds,
-    }
-  } catch (err) {
-    console.warn('[playback] 读取播放状态失败:', err)
-    return { ...EMPTY, seconds }
+    const row = readState()
+    if (!row?.source_kind || !row.source_id) return { ...EMPTY }
+    const kind = row.source_kind
+    const id = row.source_id
+    const index = Math.max(0, Math.floor(row.source_index) || 0)
+    const source = { kind, id, index, seconds: 0 }
+    const position = readPosition(row)
+    if (!position) return source
+    const item = itemAt(kind, id, index)
+    if (!item || item.itemId !== position.itemId || (item.bvid && item.bvid !== position.bvid)) return source
+    return { ...source, seconds: position.seconds, itemId: item.itemId, bvid: position.bvid }
+  } catch {
+    console.warn('[playback] 读取播放状态失败')
+    return { ...EMPTY }
   }
 }
 
-/**
- * 改「当前在播的是谁」（**下标归零**）
- *
- * 只在切源时用：换了一个列表，上一个列表的第几条对新列表毫无意义。
- * 正常播放过程中不需要单独调它 —— `saveProgress` 会顺带写好。
- */
+function writeState(kind: PlaybackSource['kind'], id: string, index: number, revision: number) {
+  getDb().prepare(
+    `INSERT INTO playback_state (id, source_kind, source_id, source_index, updated_at)
+      VALUES (1, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET source_kind = excluded.source_kind,
+        source_id = excluded.source_id, source_index = excluded.source_index,
+        updated_at = excluded.updated_at`,
+  ).run(kind || null, id || null, index, revision)
+}
+
+const nextRevision = (row?: StateRow) => Math.max(Date.now(), (row?.updated_at ?? 0) + 1)
+
 export const setPlaybackSource = (kind: PlaybackSource['kind'], id: string): void => {
-  getDb()
-    .prepare(
-      `INSERT INTO playback_state (id, source_kind, source_id, source_index, updated_at)
-       VALUES (1, ?, ?, 0, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         source_kind  = excluded.source_kind,
-         source_id    = excluded.source_id,
-         source_index = CASE
-           -- 同一个源重复调（幂等），别把正在播的位置清掉
-           WHEN playback_state.source_kind = excluded.source_kind
-            AND playback_state.source_id   = excluded.source_id
-           THEN playback_state.source_index
-           ELSE 0
-         END,
-         updated_at   = excluded.updated_at`,
-    )
-    .run(kind || null, id || null, Date.now())
+  const row = readState()
+  if (id && row?.source_kind === kind && row.source_id === id) return
+  writeState(kind, id, 0, nextRevision(row))
+  active = null
 }
 
-/**
- * 上报「切到哪一条」（**写库的唯一入口**）
- *
- * 一行 UPSERT，不碰任何列表表 —— 列表表里已经没有下标了。
- *
- * `id` 为空表示当前没有可写的目标（比如视频列表被删、视频还在放），
- * 这时**什么都不做**：保留上一次的有效记录，比清空它更接近用户预期。
- */
 export const saveProgress = (progress: PlaybackProgress): void => {
-  const { kind, id } = progress
-  if (!id) return
-  const index = Math.max(0, Math.floor(progress.index) || 0)
-  getDb()
-    .prepare(
-      `INSERT INTO playback_state (id, source_kind, source_id, source_index, updated_at)
-       VALUES (1, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         source_kind  = excluded.source_kind,
-         source_id    = excluded.source_id,
-         source_index = excluded.source_index,
-         updated_at   = excluded.updated_at`,
-    )
-    .run(kind, id, index, Date.now())
+  const { kind, id, itemId, bvid, index } = progress
+  if (!id || !itemId || !Number.isSafeInteger(index) || index < 0) return
+  if (itemAt(kind, id, index)?.itemId !== itemId) {
+    // 列表已经删除或重排，等渲染层重载队列后再写。失败不能被当成已保存。
+    throw new Error('播放队列已变化')
+  }
+  const row = readState()
+  const previous = row && readPosition(row)
+  const same = previous && previous.kind === kind && previous.id === id &&
+    previous.itemId === itemId && (!bvid || previous.bvid === bvid)
+  const revision = same ? previous.revision : nextRevision(row)
+  writeState(kind, id, index, revision)
+  active = { kind, id, itemId, bvid, seconds: 0, revision }
 }
 
-/**
- * 同步后重定位下标（**只在当前源就是它时才写**）
- *
- * 列表重新同步 / 换平台后曲目顺序会变，第 N 个位置可能已经是别的条目。
- * 主进程此刻同时握着旧列表和新列表，正是算「原来那条现在排第几」的时机。
- *
- * 别的列表不动：它们的位置本来就是历史残留，改了反而是凭空的写入。
- */
-export const relocatePlaybackIndex = (
-  kind: PlaybackSourceKind,
-  id: string,
-  index: number,
-): void => {
-  const current = getPlaybackSource()
-  if (current.kind !== kind || current.id !== id) return
-  saveProgress({ kind, id, index })
+/** 同步只更新下标。即使旧条目已被删除，读取时也会再次核对实际成员。 */
+export const relocatePlaybackIndex = (kind: PlaybackSourceKind, id: string, index: number): void => {
+  getDb().prepare(
+    'UPDATE playback_state SET source_index = ? WHERE id = 1 AND source_kind = ? AND source_id = ?',
+  ).run(Math.max(0, Math.floor(index) || 0), kind, id)
 }
 
-/**
- * 删掉某个列表 / 歌单时，把指向它的播放源改成新 id（或清空）
- *
- * 转换本地列表会换一个新 id，删除则彻底没有 —— 两种情况都要跟过去，
- * 否则 `playback_state` 会指向一个不存在的 id，下次启动读不到东西还查不出原因。
- * 换 id 时**下标原样保留**（还是同一个列表，位置没变）。
- */
 export const remapPlaybackSource = (
   kind: PlaybackSource['kind'],
   oldId: string,
   newId: string,
 ): void => {
-  const current = getPlaybackSource()
-  if (current.kind !== kind || current.id !== oldId) return
-  if (!newId) {
-    clearPlaybackSource()
-    return
-  }
-  getDb()
-    .prepare(
-      `UPDATE playback_state
-          SET source_id = ?, updated_at = ?
-        WHERE id = 1`,
-    )
-    .run(newId, Date.now())
+  const row = readState()
+  if (!row || row.source_kind !== kind || row.source_id !== oldId) return
+  if (!newId) return clearPlaybackSource()
+  const position = readPosition(row)
+  writeState(kind, newId, row.source_index, row.updated_at)
+  if (position) writePosition({ ...position, id: newId })
+  if (active) active.id = newId
 }
 
-/** 清空播放源（比如整库重建后） */
-export const clearPlaybackSource = (): void => {
-  setPlaybackSource('', '')
-}
+export const clearPlaybackSource = (): void => setPlaybackSource('', '')

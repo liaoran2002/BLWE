@@ -1,6 +1,6 @@
 <template>
   <!--
-    歌曲 / 视频列表
+    播放队列 / 切换版本
 
     和设置、歌单管理一样是 el-dialog：
     右上角没有叉号（show-close=false），点弹窗外面的空白处关闭；
@@ -9,26 +9,17 @@
   <el-dialog
     :model-value="listType != 'none'"
     :show-close="false"
-    :width="isBrowsePanel ? '56vw' : '50vw'"
+    :width="isQueue ? 'min(94vw, max(520px, 56vw))' : 'min(94vw, max(420px, 50vw))'"
     align-center
     @update:model-value="onVisibleChange"
   >
     <template #header>
       <div class="listTitle">
-        <!-- 左：刷新（两个列表面板共用一个按钮，动作不同）
-             歌单 -> 重新同步歌单；OV 的视频列表 -> 重新拉列表；MV 的视频列表 -> 重新搜索
-             点击时图标转 360°、0.5s，作为「点到了」的反馈 -->
         <div class="lt-side">
           <button
             class="lt-icon lt-refresh"
             :class="{ spin: spinning }"
-            :title="
-              isSongList
-                ? '重新同步歌单'
-                : mode === 'ov'
-                  ? '重新同步列表'
-                  : '重新搜索这首歌'
-            "
+            :title="isQueue ? (mode === 'ov' ? '重新同步视频列表' : '重新同步歌单') : '重新搜索这首歌'"
             @click="onRefresh"
           >
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -39,26 +30,16 @@
         </div>
         <!-- 中：标题 + 项数 -->
         <div class="lt-center">
-          <span class="lt-name">{{ title }}</span>
+          <span class="lt-kind">{{ isQueue ? '播放队列' : '切换版本' }}</span>
+          <span v-if="title" class="lt-name" :title="title">{{ title }}</span>
           <span class="lt-count">{{ countText }}</span>
         </div>
-        <!--
-          右：看一整列时是「放大镜 -> 点开搜索框」，看备选时是加号
-          选中一条之后会自动清空并收回放大镜（见 onItemClick）
-        -->
         <div class="lt-side lt-end">
-          <template v-if="isBrowsePanel">
-            <!--
-              添加视频：往**当前正在看的列表**里加
-
-              原来只能在「视频管理」弹窗里加，从播放界面点开列表时想加一条
-              得先绕一圈。这里放在放大镜左边，和「搜索」是一组动作：
-              一个找已有的、一个加新的。
-            -->
+          <template v-if="isQueue">
             <button
-              v-if="mode === 'ov'"
+              v-if="mode === 'ov' && queue.videoListsStore.active?.kind === 'local'"
               class="lt-icon"
-              title="添加视频到当前列表"
+              title="添加视频到播放中的列表"
               @click="importVisible = true"
             >
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -82,7 +63,7 @@
               </svg>
             </button>
           </template>
-          <button v-else class="lt-icon" title="添加视频" @click="ui.addVideoVisible = true">
+          <button v-else class="lt-icon" title="添加此歌曲的视频版本" @click="ui.addVideoVisible = true">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
               <path d="M8 3.2v9.6M3.2 8h9.6" />
             </svg>
@@ -149,16 +130,8 @@
           <!-- 时长 -->
           <div v-if="durationOf(row.item)" class="duration">{{ durationOf(row.item) }}</div>
 
-          <!--
-            收藏（空心爱心 / 实心爱心）
-
-            **只有「视频列表」才有**：收藏的语义是「这条视频我要用」——
-              - MV 的备选：收藏 = 「这首歌就播这条」的记忆；
-              - OV 的列表：收藏 = 这个列表里的收藏，会置顶（同一套 `ord` 事务）。
-            歌单里的歌不需要这个标记，收藏动作在歌单管理那边。
-          -->
           <div
-            v-if="!isSongList"
+            v-if="!isQueue || (mode === 'ov' && queue.videoListsStore.activeId)"
             class="fav"
             :class="{ on: isFav(row.item) }"
             :title="isFav(row.item) ? '取消收藏' : '收藏'"
@@ -184,16 +157,10 @@
       </ul>
     </div>
 
-    <!--
-      添加视频（复用视频管理里那个确认框）
-
-      `append-to-body` 是必须的：它挂在列表面板这个 el-dialog 里面，
-      不自带层叠会一直被父弹窗盖住。目标列表就是「正在看的那份」。
-    -->
     <VideoImportDialog
       v-model:visible="importVisible"
-      :list-id="ui.browseVideoListId"
-      :list-name="ui.browseName"
+      :list-id="queue.videoListsStore.activeId"
+      :list-name="queue.listName"
       @done="onImported"
     />
   </el-dialog>
@@ -217,6 +184,7 @@ import VideoImportDialog from './VideoImportDialog.vue';
  * 不再整包回传到渲染层。
  */
 export interface VideoListItem {
+  favorites?: boolean;
   bvid: string;
   title: string;
   /** 某站缩略图 */
@@ -334,20 +302,6 @@ export default defineComponent({
     };
   },
   computed: {
-    /**
-     * 这些 store（播放状态按域拆成了多个）
-     *
-     * 这个弹窗**不再向父组件要数据、也不再 emit 意图** —— 面板该显示什么、
-     * 点一行该干什么，全在 store 里。父组件（App.vue）只剩 `<SongVideoListDialog />`
-     * 一行，连 prop 都不传。
-     *
-     * 下面那几个同名 computed 是刻意的：模板里还是写 `title` / `list` / `listType`，
-     * 但它们现在来自 store 而不是 props —— 模板因此一行都不用改。
-     *
-     * 播放相关的状态按业务域拆成了多个 store（原来全在一个 player store 里）：
-     * 下面每个 computed 取一个（Pinia 返回同一个单例，调用没有开销），
-     * 模板里就用 `playback.xxx` / `queue.xxx` / `ui.xxx` 直接读。
-     */
     ui() {
       return useUiStore();
     },
@@ -361,9 +315,9 @@ export default defineComponent({
     title(): string {
       return this.ui.panelTitle;
     },
-    /** 面板里的条目：歌单是 PlaylistSong，视频列表是 VideoListItem */
+    /** 队列和候选都保留各自的原始字段。 */
     list(): ListItem[] {
-      return this.ui.panelList as ListItem[];
+      return this.ui.panelList;
     },
     listType(): string {
       return this.ui.listType;
@@ -372,28 +326,12 @@ export default defineComponent({
     currentIndex(): number {
       return this.ui.panelIndex;
     },
-    /** 当前这条已收藏的 bvid（MV 候选视频显示实心爱心） */
-    favorites(): string[] {
-      return this.queue.favoriteBvids;
-    },
     /** 当前工作区：`ov` / `mv` */
     mode(): string {
       return this.queue.mode;
     },
-    /** 面板装的是歌单（MV 的播放队列）。OV 里没有歌单这一层 */
-    isSongList(): boolean {
-      return this.listType === 'songList';
-    },
-    /**
-     * 面板装的是「当前这一列」，还是「当前这条的备选」
-     *
-     *  - 看一整列（MV 的歌单 / OV 的合集）：能按关键词过滤、点行 = 播这一列的第 N 条；
-     *  - 看备选（MV 的视频列表）：没有过滤（右上角是加号）、点行 = 换一个视频版本。
-     *
-     * `videoList` 在两个工作区里装的东西不同，这个判断就是那处差别**唯一**的落点。
-     */
-    isBrowsePanel(): boolean {
-      return this.isSongList || this.mode === 'ov';
+    isQueue(): boolean {
+      return this.listType === 'queue';
     },
     /**
      * 实际渲染的行
@@ -403,27 +341,25 @@ export default defineComponent({
      */
     rows(): { item: ListItem; index: number }[] {
       const all = this.list.map((item, index) => ({ item, index }));
-      if (!this.isBrowsePanel) return all;
+      if (!this.isQueue) return all;
       const kw = this.keyword.trim().toLowerCase();
       if (!kw) return all;
       return all.filter(({ item }) => haystackOf(item).includes(kw));
     },
     /** 头部计数：过滤时显示「命中 / 总数」 */
     countText(): string {
-      if (this.isBrowsePanel && this.keyword.trim()) {
+      if (this.isQueue && this.keyword.trim()) {
         return `${this.rows.length} / ${this.list.length} 项`;
       }
       return `${this.list.length} 项`;
     },
     /** 一条都没有时的提示（空库指向入口，过滤无结果只说没匹配） */
     emptyText(): string {
-      if (this.isBrowsePanel && this.keyword.trim()) {
+      if (this.isQueue && this.keyword.trim()) {
         return this.mode === 'ov' ? '没有匹配的视频' : '没有匹配的歌曲';
       }
-      if (this.mode === 'ov') {
-        return '这里还没有视频 —— 点左上角打开「视频管理」导入收藏夹，或新建一个本地列表';
-      }
-      return '列表是空的';
+      if (!this.isQueue) return '还没有可选版本，可以重新搜索或手动添加视频';
+      return '播放队列为空，请从左上角打开歌单管理或视频管理，选择要播放的内容';
     },
   },
   watch: {
@@ -440,6 +376,7 @@ export default defineComponent({
         // 弹窗挂载 + 过渡要一点时间，等一拍再滚到当前项
         setTimeout(() => this.scrollToActive(), 120);
       } else {
+        this.importVisible = false;
         // 关掉时收起搜索并清掉过滤词：下次打开是完整列表 + 放大镜
         this.keyword = '';
         this.searchOpen = false;
@@ -505,18 +442,8 @@ export default defineComponent({
     bvidOf(item: ListItem): string {
       return isVideoItem(item) ? item.bvid : '';
     },
-    /** 这一项是不是已收藏
-     *
-     * 两个来源：
-     *  - MV 候选视频：`favorites`（这首歌选中的 bvid 列表）；
-     *  - OV 列表条目：条目自己的 `favorites` 标记（同一个 bvid 换个列表就不一样，
-     *    所以只能挂在条目上，不能挂在视频上）。
-     */
     isFav(item: ListItem): boolean {
-      const bvid = this.bvidOf(item);
-      if (!bvid) return false;
-      if (this.favorites.includes(bvid)) return true;
-      return (item as PlaylistSong).favorites === true;
+      return isVideoItem(item) && item.favorites === true;
     },
     /**
      * 左上角刷新
@@ -550,8 +477,8 @@ export default defineComponent({
       this.searchOpen = false;
     },
     onItemClick(item: ListItem, index: number) {
-      if (this.isBrowsePanel) {
-        void this.queue.onBrowsePlay(index);
+      if (this.isQueue) {
+        void this.playback.playAt(index);
         this.closeSearch();
         /**
          * 收回搜索后，滚到**刚点的这首**（不是 currentIndex）
@@ -569,7 +496,7 @@ export default defineComponent({
         });
         return;
       }
-      void this.playback.playCandidate((item as VideoListItem).bvid);
+      if (isVideoItem(item)) void this.playback.switchVersion(item.bvid);
     },
     /**
      * el-dialog 关掉时（点空白处 / Esc）把 listType 置回 none
@@ -582,7 +509,7 @@ export default defineComponent({
     },
     /** 添加完一条/一批：重读列表，正在播的话顺带重定位队列下标 */
     async onImported(): Promise<void> {
-      await this.ui.refreshBrowseAfterEdit();
+      await this.queue.reloadCurrentPlaylistSongs();
     },
     /** 把第 index 行滚进视野（默认居中、平滑） */
     scrollToIndex(index: number, smooth = true): void {
@@ -604,7 +531,7 @@ export default defineComponent({
 .listTitle {
   color: inherit;
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
   /*
@@ -623,9 +550,9 @@ export default defineComponent({
 .lt-end {
   justify-content: flex-end;
 }
-/* 歌曲列表右上角的搜索框（和歌单管理里那个一样的作用） */
-.lt-search {
-  width: 180px;
+/* 小窗口为标题、条目数和操作按钮留出空间。 */
+.lt-end .lt-search {
+  width: min(180px, 24vw);
 }
 .lt-center {
   display: flex;
@@ -687,14 +614,19 @@ export default defineComponent({
   opacity: 1;
   color: var(--accent-danger);
 }
-.lt-name {
+.lt-kind {
+  flex: none;
   font-weight: 600;
+}
+.lt-name {
+  min-width: 0;
   max-width: 60%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .lt-count {
+  white-space: nowrap;
   font-size: calc(12px * var(--fs));
   opacity: 0.55;
 }

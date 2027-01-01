@@ -88,7 +88,7 @@
       <!--
         三个复选框是**叠加**关系（不是三选一）：
           · 暂停时停止倒计时  —— 视频暂停，倒计时也停
-          · 视频播放完毕后停止播放 —— 到点不立刻停，等播到某个视频的第 1 秒
+          · 视频播放完毕后停止播放，区间循环等到下一次 B 点
           · 停止播放后关闭程序 —— 把「停止播放」升级成「关闭程序」
       -->
       <label class="slp-check">
@@ -97,7 +97,7 @@
       </label>
       <label class="slp-check">
         <input type="checkbox" v-model="draftOptions.waitVideoEnd" />
-        <span>视频播放完毕后停止播放</span>
+        <span>视频播完后停止（A/B 循环时等到 B 点）</span>
       </label>
       <label class="slp-check">
         <input type="checkbox" v-model="draftOptions.closeApp" />

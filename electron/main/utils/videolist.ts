@@ -285,7 +285,7 @@ const refreshCount = (db: ReturnType<typeof getDb>, listId: string): void => {
  * 也就是说：**你收藏的、你手动加的，同步不会删**；哪怕它在某站那边已经取消了收藏，
  * 只要本地还收藏着就留着（真要删就在列表里右键删掉）。
  *
- * 顺序重排后播放位置由调用方按 bvid 重定位（`relocatePlaybackIndex`）—— 它记的是下标，会漂。
+ * 合并前记住当前 BV，合并后按实际显示顺序重定位。同步和重复导入共用这条路径。
  */
 /**
  * 把一批条目**并到列表头部**
@@ -306,13 +306,9 @@ const mergeHeadInto = (
   listId: string,
   items: BiliListItem[],
 ): number => {
-  const known = new Set(
-    (
-      db.prepare(`SELECT bvid FROM videolist_items WHERE list_id = ?`).all(listId) as Array<{
-        bvid: string
-      }>
-    ).map((row) => row.bvid),
-  )
+  const ordered = db.prepare('SELECT bvid FROM videolist_items WHERE list_id = ? ORDER BY ord ASC')
+  const before = ordered.all(listId) as Array<{ bvid: string }>
+  const known = new Set(before.map((row) => row.bvid))
   const fresh = items.filter((item) => !known.has(item.bvid))
   if (fresh.length === 0) return 0
 
@@ -340,6 +336,14 @@ const mergeHeadInto = (
   )
   const now = Date.now()
   fresh.forEach((item, index) => insert.run(listId, item.bvid, base + index, now))
+  const playing = getPlaybackSource()
+  if (playing.kind === 'ov' && playing.id === listId) {
+    // 收藏置顶后 ord 可能不连续，不能把排序值直接用作数组下标。
+    const bvid = before[playing.index]?.bvid
+    const after = ordered.all(listId) as Array<{ bvid: string }>
+    const index = after.findIndex((row) => row.bvid === bvid)
+    if (index >= 0) relocatePlaybackIndex('ov', listId, index)
+  }
   return fresh.length
 }
 
@@ -489,19 +493,8 @@ export const syncVideoList = async (id: string): Promise<VideoListSyncResult> =>
       if (!next.hasMore) break
     }
 
-    /**
-     * 同步前正在播的那条（按 bvid 记，不按下标）
-     *
-     * 下标只在**这个列表就是当前播放源**时有意义 —— 它在 `playback_state` 那一行，
-     * 别的列表自己不再存位置。
-     */
-    const playback = getPlaybackSource()
-    const playingIndex = playback.kind === 'ov' && playback.id === id ? playback.index : 0
-    const playingBvid = getVideoListItems(id)[playingIndex]?.bvid ?? null
-
     const db = getDb()
     let added = 0
-    let nextIndex = 0
     tx(() => {
       added = mergeHeadInto(db, id, incoming)
 
@@ -510,23 +503,6 @@ export const syncVideoList = async (id: string): Promise<VideoListSyncResult> =>
           | { n: number }
           | undefined
       )?.n ?? 0
-
-      /**
-       * 播放位置按 bvid 重定位
-       *
-       * 头部插入了新条目 → 全体下标后移，不重定位的话下次打开就在播「上一条」。
-       */
-      if (total > 0) {
-        if (playingBvid) {
-          const pos = (
-            db
-              .prepare(`SELECT ord FROM videolist_items WHERE list_id = ? AND bvid = ?`)
-              .get(id, playingBvid) as { ord: number } | undefined
-          )?.ord
-          nextIndex = typeof pos === 'number' ? pos : Math.min(playingIndex, total - 1)
-        }
-        nextIndex = Math.max(0, Math.min(nextIndex, total - 1))
-      }
 
       /**
        * `has_more` 只在「第 1 页就说没有下一页」时写成 0（整个列表就一页）；
@@ -548,8 +524,6 @@ export const syncVideoList = async (id: string): Promise<VideoListSyncResult> =>
         id,
       )
     })
-    /** 顺序已重排，把播放位置跟过去（不是当前源就什么都不做） */
-    relocatePlaybackIndex('ov', id, nextIndex)
 
     console.log(`[videolist] 已同步《${first.name || record.name}》：+${added}`)
     return {

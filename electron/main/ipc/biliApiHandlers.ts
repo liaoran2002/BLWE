@@ -15,6 +15,7 @@ import { AUDIO_QUALITY_OPTIONS, findQualityOption, qualityLabelOf } from '@commo
 import { rankVideos, baseSongName } from '@common/utils/videoRank'
 import { joinCacheKey } from '@common/types/playlist'
 import { durationToSeconds } from '@common/utils/duration'
+import { isRequestTimeout } from '@common/requestTimeout'
 import * as biliApi from '../biliApi'
 import { isUrlUsable, readQualityOptions } from '../biliApi'
 import type { DashStreams } from '../biliApi'
@@ -288,6 +289,7 @@ export const registerApiHandlers = (context: ApiContext): void => {
      * 用户看不懂，也没必要把接口的说法暴露出去。原文只打日志。
      */
     if (result.code !== 0) {
+      biliApi.checkPlaybackAccess(result.code)
       console.warn(`[search] 第 1 轮搜索返回非 0（code=${result.code}）：${result.message ?? ''}`)
       throw new Error('搜索失败，请稍后再试')
     }
@@ -380,7 +382,8 @@ export const registerApiHandlers = (context: ApiContext): void => {
         roundsDetail: picked.roundsDetail ?? [],
       }
     } catch (err) {
-      /** 补齐/降级失败**不能**让搜索整体失败 —— 用原结果继续 */
+      // 限流和账号问题必须停止后续取址，其他补齐失败仍可使用已有结果。
+      if (isRequestTimeout(err) || biliApi.isRateLimitError(err) || err instanceof biliApi.VideoRequestError) throw err
       console.warn('[search] 补齐/降级搜索失败（用原始结果继续）:', err)
     }
 
@@ -669,11 +672,10 @@ export const registerApiHandlers = (context: ApiContext): void => {
     cacheManager.upsertVideoMeta(cacheKey, { bvid, duration: sec })
   })
 
-  /*
-   * 没有 `api:setSelectedBvid`：写入在 `api:resolveVideo` 内部完成
-   * （每次真正切到某个视频时一行 upsert）。独立的 set 频道是 JSON 时代的
-   * 「攒到切歌/退出才写一次」的产物，换 SQLite 后不再需要，已删。
-   */
+  // 取址也被后台预热使用。只有播放器确认新版本后才更新上次选择。
+  mainHandle('api:rememberSongVideo', ({ cacheKey, bvid }) => {
+    if (cacheKey && bvid && cacheEnabled()) cacheManager.setSelectedBvid(cacheKey, bvid)
+  })
 
   mainHandle('api:resolveVideo', async ({ bvid, keyword, skipCache, noDash, qn, audioId }) => {
     try {
@@ -694,12 +696,12 @@ export const registerApiHandlers = (context: ApiContext): void => {
        *
        * `stat` 一次是为了「文件被移走 / 删掉」时给一句人话。
        * 失败**不删库里的行**：用户可能只是拔了移动硬盘，过两天还要用；
-       * OV 的连续失败刹车会接住，不会一路跳过去。
+       * 播放器会说明暂停原因并提供重新定位入口。
        */
       if (isLocalBvid(bvid)) {
         const local = getLocalVideo(bvid)
         if (!local) {
-          return { videoUrl: null, error: '这个本地视频没有登记记录', isLocal: true }
+          return { videoUrl: null, code: 'LOCAL_MISSING' as const, isLocal: true }
         }
         try {
           const stat = await fs.promises.stat(local.filePath)
@@ -792,10 +794,10 @@ export const registerApiHandlers = (context: ApiContext): void => {
        *    都退化成联网重解析。
        */
       const cachedAddress =
-        keyword && !targetVideo ? null : cacheManager.getVideoAddress(bvid)
+        !cacheEnabled() || (keyword && !targetVideo) ? null : cacheManager.getVideoAddress(bvid)
 
       // 分支：使用缓存 / 重新解析
-      if (targetVideo && cachedAddress && !skipCache) {
+      if (cachedAddress && !skipCache) {
         const prevDashTried = cachedAddress.dashTried
         const cachedDurl = cachedAddress.durlUrl
         const cachedDash = cachedAddress.playurl
@@ -810,29 +812,27 @@ export const registerApiHandlers = (context: ApiContext): void => {
          * 否则每次解析都要白重取一遍 —— 这就是「没退出登录却老在重新解析」的来源之一。
          */
         const cachedLoginState = cachedAddress.loginState
-        const loginChanged = loggedIn === true && cachedLoginState === false
+        const loginChanged = loggedIn != null && cachedLoginState != null && loggedIn !== cachedLoginState
         /**
          * 关键：以前只判断「缓存里有没有数据」，从不检查播放地址是否过期。
          * 某站直链带签名时效（deadline），实测缓存里 38 条地址有 21 条已过期，
          * 于是播放器拿到死链 -> 触发 error -> 用户看到「视频加载失败，已跳过」。
          * 这里加上时效校验，过期就重新解析。dash 的两条流都要检查。
          */
-        const urlUsable =
-          isUrlUsable(cachedDurl ?? cachedDash?.videoUrl ?? null) &&
-          (!cachedDash || isUrlUsable(cachedDash.audioUrl))
-        // 想要 dash、缓存里却没有，且之前没试过 dash -> 重取一次做升级。
-        // 必须要求「缓存里确实有播放数据」：否则这条只是该视频的首次解析，
-        // 打日志会变成「每切一首歌就重新解析」的假象（而且文案也不对）。
+        const urlUsable = noDash || !cachedDash
+          ? isUrlUsable(cachedDurl)
+          : isUrlUsable(cachedDash.videoUrl) && isUrlUsable(cachedDash.audioUrl)
+
         const needDashUpgrade = hasValidData && !noDash && !cachedDash && !prevDashTried
         // 明确要求 durl（dash 播放失败后的兜底）但缓存只有 dash -> 也要重取
         const needDurl = Boolean(noDash) && !cachedDurl
 
         if (hasValidData && !loginChanged && urlUsable && !needDashUpgrade && !needDurl) {
           videoUrl = cachedDurl
-          dash = cachedDash
+          dash = noDash ? null : cachedDash
         } else {
           if (loginChanged) {
-            console.log('[video] 缓存的地址是未登录时取的，现已登录，重新解析:', bvid)
+            console.log('[video] 登录状态变化，重新解析:', bvid)
           }
           if (!urlUsable && (cachedDurl || cachedDash)) {
             /**
@@ -938,30 +938,7 @@ export const registerApiHandlers = (context: ApiContext): void => {
         durationToSeconds(viewInfo?.duration) ?? durationToSeconds(targetVideo?.duration)
 
       /**
-       * 写回缓存 —— 两件事的时机**故意不同**
-       *
-       * ⚠️ **地址列不再要求 `keyword`**：视频列表的条目播放时压根没有缓存键
-       * （它就是它自己，没有「属于哪首歌」），但地址照样要落库 —— 不然每次
-       * 点同一个视频都重新联网解析一遍。`updateVideoResult` 的第一参数传空串
-       * 时只写 `videos` 表、跳过 `song_videos`（那边是「候选关系」，跟它无关）。
-       *
-       * 1. **地址列**：只在**真的重新解析过**时写（`resolvedFresh`）。
-       *    踩过：原来只要读到过这个 keyword 的缓存就无条件整包 `save` ——
-       *    纯缓存命中、续播、预热下一首都会触发一次「同步 stringify + 写盘 + rename」
-       *    （那个 JSON 最大能到几 MB），既阻塞主进程又白白磨损磁盘，而且什么都没改。
-       *    现在按主键更新一行，没解析就什么都不写。
-       *
-       * 2. `selectedBvid`：**放宽成「只要用户切到了这个视频就写」**。
-       *    这里修的是一个实打实的 bug：原条件 `keyword && cached && resolvedFresh` 里
-       *    `resolvedFresh` 只在联网重新解析时才为 true，于是**缓存命中时压根不写回** ——
-       *    用户在缓存有效期内换了视频，`selectedBvid` 一直停在很久以前那次解析的 bvid 上，
-       *    表现就是「切回上一首歌，播的不是上次那首最后播的视频」。
-       *    现在是一行 upsert，写入成本和「一次 setItem」差不多，不值得再省。
-       *
-       *    注意这里**没有**区分「用户切过来的」和「预热顺手解析的」：
-       *    `warmApi` 也会走这个接口，所以预热同样会把它探测的那首歌的 selectedBvid 写掉 ——
-       *    而预热挑的 bvid 与 `changeSong` 逐字一致，写进去的就是「这首歌该播的那个」。
-       *
+       * 只缓存新解析的播放地址。直接播放视频时 keyword 为空，不写歌曲候选关系。
        * `meta` 只在**这一行还不在库里**时用得上（见 updateVideoResult 的注释）：
        * 正在续播的视频可能早已不在搜索结果里，补插时顺手把 view 响应里的
        * 标题/封面一起写上，免得列表里出现一个空壳。
@@ -978,9 +955,6 @@ export const registerApiHandlers = (context: ApiContext): void => {
           noDash === true,
           { title: title ?? '', pic, author: targetVideo?.author ?? null, duration },
         )
-      }
-      if (keyword && cacheEnabled()) {
-        cacheManager.setSelectedBvid(keyword, bvid)
       }
 
       /**
@@ -1042,16 +1016,13 @@ export const registerApiHandlers = (context: ApiContext): void => {
         options,
       }
     } catch (err) {
-      console.error('解析视频地址异常：', err)
-      /**
-       * `AUTH_FAILED` 是 `requestPlayUrl` 特意抛出来的（cookie 过期 / 没权限），
-       * 原来和其它异常一样被拍成「视频地址解析失败」，渲染层永远不知道该重新登录。
-       * 这里保留错误码，让界面能提示「登录已失效」。
-       */
-      if (err instanceof Error && err.message === 'AUTH_FAILED') {
-        return { videoUrl: null, error: 'AUTH_FAILED' }
-      }
-      return { videoUrl: null, error: '视频地址解析失败' }
+      const code = isRequestTimeout(err) ? 'TIMEOUT'
+        : biliApi.isRateLimitError(err) ? 'RATE_LIMIT'
+        : err instanceof biliApi.VideoRequestError ? err.code
+        : err instanceof Error && err.message === '网络请求失败，请稍后再试' ? 'NETWORK'
+        : 'RESOLVE_FAILED'
+      console.warn('[video] 取址失败', code)
+      return { videoUrl: null, code, error: '视频地址解析失败' }
     }
   })
 }

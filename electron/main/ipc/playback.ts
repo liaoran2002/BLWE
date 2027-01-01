@@ -21,5 +21,5 @@ export const registerPlaybackHandlers = (): void => {
   mainHandle('playback:progress', (params) => saveProgress(params))
 
   /** 每秒一次：只写 userData/last_position 那个小文件，不碰库 */
-  mainHandle('playback:position', ({ seconds }) => saveLastPosition(seconds))
+  mainHandle('playback:position', saveLastPosition)
 }

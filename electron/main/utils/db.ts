@@ -914,21 +914,13 @@ export const getDb = (): SqliteDatabase => {
  * 频率不用高（`cache.prune()` 里顺手跑一次），代价是一次全表扫。
  */
 export const gcOrphanVideos = (): number => {
-  try {
-    const result = getDb()
-      .prepare(
-        `DELETE FROM videos
-          WHERE bvid NOT IN (SELECT bvid FROM song_videos)
-            AND bvid NOT IN (SELECT bvid FROM videolist_items)`,
-      )
-      .run()
-    const changed = Number(result.changes) || 0
-    if (changed > 0) console.log(`[db] 已清理 ${changed} 条没有引用的视频实体`)
-    return changed
-  } catch (err) {
-    console.error('[db] 清理孤儿视频失败:', err)
-    return 0
-  }
+  const result = getDb().prepare(`
+    DELETE FROM videos
+     WHERE bvid NOT IN (SELECT bvid FROM song_videos)
+       AND bvid NOT IN (SELECT bvid FROM videolist_items)
+       AND bvid NOT IN (SELECT selected_bvid FROM song_meta WHERE selected_bvid IS NOT NULL)
+  `).run()
+  return Number(result.changes)
 }
 
 /**

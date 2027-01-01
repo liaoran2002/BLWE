@@ -14,7 +14,7 @@
     align-center
   >
     <template #header>
-      <div class="av-head">添加视频</div>
+      <div class="av-head">添加视频版本</div>
     </template>
 
     <div class="av-body">

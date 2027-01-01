@@ -29,7 +29,7 @@ import { watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import defaultSetting from '@common/defaultSetting';
 import electronApi from '../api/electron';
-import type { VideoElement } from '../types/app';
+import { watchWallpaperAudio } from '../utils/wallpaperAudio';
 
 export const boot = {
   async init(): Promise<void> {
@@ -92,48 +92,55 @@ export const boot = {
       console.warn('[videolist] 加载视频列表失败', err);
     }
   
-    /**
-     * 视频管理页默认停在哪个列表
-     *
-     * 纯读库、**不参与播放**：`loadBrowseList` 优先停「正在播的那个列表」，
-     * 没有就退回第一个。以前这里还会顺手把第一个列表设成「当前播放源」，
-     * 等于开机替用户决定了播什么 —— 现在播放源只认库里的 `playback_state`，
-     * 两边不再互相污染。
-     */
-    await ui.loadBrowseList();
-  
     // 后台做启动同步，不阻塞续播
     void system.runStartupSync();
-    // 按歌单的定时同步策略装心跳（记下指纹，免得后续无关的配置广播重建它）
-    system._syncKey = `${playlists.hasIntervalSync}|${playlists.minSyncInterval}|${videoLists.hasIntervalSync}|${videoLists.minSyncInterval}`;
-    system.setupSyncTimer();
   
     // 优先续播；没有可续播内容时退回「当前歌单的第一首」
     const resumed = await playback.tryResume();
     if (!resumed) await queue.loadPlaylist();
   },
 
-  /**
-   * 声音输出设备变化时暂停播放（设置项 `player.pauseOnDeviceChange`）
-   *
-   * 插拔耳机、切换默认输出设备时，正在播的音频有可能会跑到另一个设备上，
-   * 所以先暂停，等用户自己决定继续。（`devicechange` 不区分输入/输出设备，
-   * 这是渲染进程能拿到的唯一信号。）
-   */
+  /** 仅在确认音频输出变化后调用。 */
   onAudioDeviceChange(): void {
     const setting = useSettingStore();
     const playback = usePlaybackStore();
     if (!setting.setting['player.pauseOnDeviceChange']) return;
     if (playback.paused) return;
-    playback.playControl();
-    ElMessage.info('检测到声音输出设备变化，已暂停播放');
+    if (!playback.currentBvid || playback.videoEl()?.paused) return;
+    playback.pauseWithReason('DEVICE');
   },
 
-  setupAudioDeviceWatch(): void {
-  
-    const md = navigator.mediaDevices;
-    if (!md || typeof md.addEventListener !== 'function') return;
-    md.addEventListener('devicechange', boot.onAudioDeviceChange);
+  setupAudioDeviceWatch(md = navigator.mediaDevices): () => void {
+    if (!md?.addEventListener || !md.enumerateDevices) return () => {};
+    let baseline: string | undefined;
+    let request = 0;
+    const refresh = async () => {
+      const sequence = ++request;
+      const playback = usePlaybackStore();
+      const stream = playback.engine?.stream;
+      const enabled = useSettingStore().setting['player.pauseOnDeviceChange'] && !playback.paused;
+      try {
+        const devices = await md.enumerateDevices();
+        if (sequence !== request) return;
+        // 列表排序可能变化。默认输出的 deviceId 固定，需额外比较对应的物理设备。
+        const outputs = devices.filter(d => d.kind === 'audiooutput').map(d =>
+          JSON.stringify([d.deviceId, d.deviceId === 'default' ? d.groupId || d.label : '']),
+        ).sort();
+        const current = JSON.stringify(outputs);
+        const changed = baseline !== undefined && baseline !== current;
+        baseline = current;
+        if (changed && enabled && stream === playback.engine?.stream) boot.onAudioDeviceChange();
+      } catch {
+        // 无法枚举时不猜测原因。下次成功只重建基线。
+        if (sequence === request) baseline = undefined;
+      }
+    };
+    md.addEventListener('devicechange', refresh);
+    void refresh();
+    return () => {
+      ++request;
+      md.removeEventListener('devicechange', refresh);
+    };
   },
 
   /**
@@ -151,12 +158,12 @@ export const boot = {
      * 都是 fire-and-forget 的 IPC —— 主进程收到就是一次写文件 / 两行 UPDATE，
      * 不再是以前那样往 setting 里写全局秒数（那条路要防抖 + flush 才敢说落盘了）。
      */
-    system.savePosition();
     system.saveProgress();
+    system.savePosition();
     /**
      * 退出时**不需要**再写 `selectedBvid`
      *
-     * 它已经在每次切视频时落库了（见 `playCandidate` → `api:resolveVideo`），
+     * 非临时版本在首帧加载时保存（见 `onVideoLoaded` → `api:rememberSongVideo`），
      * 这里再写一次是重复的。而且 `beforeunload` 是同步的、Electron 不会等 promise，
      * 真要写还得依赖 `ipcRenderer.invoke` 的同步投递，属于把正确性押在一个
      * 不好验证的行为上 —— 没必要，那条数据早就是最新的了。
@@ -182,10 +189,42 @@ export const boot = {
   },
 
   /** 把 `<video>` 元素交给 store（组件 onMounted 时调，onBeforeUnmount 时传 null） */
-    attachVideo(el: VideoElement | null): void {
+  attachVideo(el: HTMLVideoElement | null): void {
     const playback = usePlaybackStore();
-      playback._videoHolder.el = el;
-    },
+    playback._videoHolder.el = el;
+    if (el) playback._stopWatchers.push(watchWallpaperAudio(el, electronApi.onWallpaperAudioOnly));
+  },
+
+  watchSyncTimer(): () => void {
+    const playlists = usePlaylistStore();
+    const videos = useVideoListStore();
+    const system = useSystemStore();
+    return watch(
+      [() => playlists.minSyncInterval, () => videos.minSyncInterval],
+      () => system.setupSyncTimer(),
+      { immediate: true },
+    );
+  },
+
+  /** 壁纸上无法操作弹窗。只收起面板，保留定时任务和暂停原因。 */
+  watchWallpaper(): () => void {
+    const windowStore = useWindowStore();
+    const ui = useUiStore();
+    const sleep = useSleepStore();
+    return watch(
+      () => windowStore.wallpaperEnabled,
+      (enabled) => {
+        if (!enabled) return;
+        ui.listType = 'none';
+        ui.closeManagers();
+        sleep.sleepPanelVisible = false;
+        ui.settingsVisible = false;
+        ui.aboutVisible = false;
+        ui.addVideoVisible = false;
+      },
+      { immediate: true },
+    );
+  },
 
   bootstrap(): void {
     const drop = useDropStore();
@@ -196,7 +235,7 @@ export const boot = {
     const sleep = useSleepStore();
     const windowStore = useWindowStore();
     const setting = useSettingStore();
-    const playlists = usePlaylistStore();
+    playback._stopWatchers.push(boot.watchSyncTimer());
     // 配置在 src/main.ts 里已经拉取完成，这里直接初始化播放状态
     void boot.init();
     /**
@@ -304,7 +343,7 @@ export const boot = {
       (reason) => {
         console.warn('[wallpaper] 不可用（技术原因）：', reason);
         ElMessage.warning(
-          '壁纸模式在当前系统上用不了。可以继续用窗口模式，功能不受影响。',
+          '暂时无法使用桌面壁纸，已回到播放器。请稍后重试。',
         );
       },
     );
@@ -335,7 +374,7 @@ export const boot = {
       windowStore.isFullscreen = val;
     });
     // 声音输出设备变化时暂停（插拔耳机 / 切默认设备）
-    boot.setupAudioDeviceWatch();
+    playback._stopWatchers.push(boot.setupAudioDeviceWatch());
     // 片尾看门狗：常驻一个 1 秒的心跳（内部条件很严，平时几乎不做任何事）
     playback.startEndWatch();
     /**
@@ -385,20 +424,7 @@ export const boot = {
     window.addEventListener('beforeunload', boot.onBeforeUnload);
   
     // #region  watchers（原来是组件的 watch 块）
-    /** 进壁纸模式就先把所有弹窗收掉（弹窗在桌面层点不动也关不掉） */
-    playback._stopWatchers.push(
-      watch(
-        () => windowStore.wallpaperEnabled,
-        (enabled) => {
-          if (!enabled) return;
-          ui.listType = 'none';
-          ui.playlistManagerVisible = false;
-          ui.settingsVisible = false;
-          ui.aboutVisible = false;
-          ui.addVideoVisible = false;
-        },
-      ),
-    );
+    playback._stopWatchers.push(boot.watchWallpaper());
     /**
      * 全屏 -> 自动锁定（设置里开关，默认关）
      *
@@ -443,15 +469,6 @@ export const boot = {
             v.volume = playback.currentVolume / 100;
             v.muted = playback.isMuted;
           }
-          // 只有「有没有定时歌单 / 最小间隔」变了才重建定时器，
-          // 否则播放中每 5 秒广播一次 resumeTime 会把 30 分钟的心跳无限推迟。
-          // 这个 watch 不在 boot() 的作用域里，视频列表那边要现取（Pinia 单例，无开销）
-          const videoLists = useVideoListStore();
-          const syncKey = `${playlists.hasIntervalSync}|${playlists.minSyncInterval}|${videoLists.hasIntervalSync}|${videoLists.minSyncInterval}`;
-          if (syncKey !== system._syncKey) {
-            system._syncKey = syncKey;
-            system.setupSyncTimer();
-          }
           system.updateTaskbarProgress();
         },
         { deep: true },
@@ -470,6 +487,7 @@ export const boot = {
     const drop = useDropStore();
     for (const stop of playback._stopWatchers) stop();
     playback._stopWatchers = [];
+    playback.cancelPendingEnd();
     playback.stopDashSession();
     playback.stopBufferTicker();
     // 定时暂停：停掉 ticker 并退订（否则组件没了 interval 还在跑）
@@ -477,7 +495,6 @@ export const boot = {
     sleep._sleepUnsub = null;
     sleep._sleepTimer?.dispose();
     sleep._sleepTimer = null;
-    navigator.mediaDevices?.removeEventListener?.('devicechange', boot.onAudioDeviceChange);
     // 自绘托盘菜单的守卫与其他监听一起摘掉
     // （守卫本身已经注释掉，这里同样注释，留着对照）
     // document.removeEventListener('mousedown', boot.onTrayMenuGuard, true);

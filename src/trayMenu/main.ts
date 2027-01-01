@@ -181,13 +181,11 @@ const ITEMS: Item[] = [
      *    它**不看状态标志**，而是问系统「窗口是不是真的还挂在桌面壁纸层」，
      *    是就摘下来，然后 `show()` + `focus()`。
      *
-     * 为什么壁纸模式用的是 `restoreWindow` 而不是 `toggleWallpaper`：
-     * 万一是「标志说在窗口模式、窗口其实还挂在桌面层」这种漂移，
-     * `restoreWindow` 也能救回来（它三个条件取或），而 `toggleWallpaper` 只看标志会走错方向。
-     * 顺带它还会把窗口显示出来并前置 —— 点「窗口模式」本来就该看到窗口。
+     * 恢复失败时仍保留重试入口，确认已脱离桌面后再显示窗口。
      */
     action: (s) => (s.windowHidden || s.wallpaperEnabled ? 'restoreWindow' : 'toggleWallpaper'),
-    label: (s) => (s.windowHidden ? '恢复窗口' : s.wallpaperEnabled ? '窗口模式' : '壁纸模式'),
+    label: (s) => s.wallpaperRestoreFailed ? '恢复失败，单击重试'
+      : s.windowHidden ? '恢复窗口' : s.wallpaperEnabled ? '窗口模式' : '壁纸模式',
   },
   {
     /**
@@ -203,13 +201,6 @@ const ITEMS: Item[] = [
 ]
 
 /**
- * 列表**只在启动时建一次**，之后只改文案
- *
- * 菜单开着时进度条会每 300ms 推一次状态；如果每次重建这几个 div，
- * 用户按下和抬起之间元素被换掉，`mouseup` 就落不到同一个元素上（点不动）。
- * 每个元素自己记住当前动作，只有文案随状态变。
- */
-/**
  * 统一包一层失败处理
  *
  * 托盘菜单页里所有调用都是「发出去就不管」的：主进程 handler 一旦抛错，
@@ -222,33 +213,30 @@ const run = (action: TrayMenuAction, value?: number): void => {
   });
 }
 
+// 整个菜单只记录一次左键按下。各项独立记录会让两次反向拖动误触「退出程序」。
+let pressedOn: HTMLElement | null = null
+const clearPress = (): void => { pressedOn = null }
+document.addEventListener('mouseup', clearPress) // 在空白处或滑块上松手也要清掉
+document.addEventListener('pointercancel', clearPress)
+window.addEventListener('blur', clearPress)
+
+const onActivate = (el: HTMLElement, activate: () => void): void => {
+  el.addEventListener('mousedown', (e) => {
+    pressedOn = e.button === 0 ? el : null
+  })
+  el.addEventListener('mouseup', (e) => {
+    const same = pressedOn === el
+    clearPress()
+    if (e.button === 0 && same) activate()
+  })
+}
+
+// 每 300ms 的状态推送只改文案与动作，按下到松手之间保持同一个元素。
 const listEls: { el: HTMLElement; current: TrayMenuAction }[] = ITEMS.map((item) => {
   const el = document.createElement('div')
   el.className = item.danger ? 'item danger' : 'item'
   const entry = { el, current: 'showPlaylist' as TrayMenuAction }
-  /**
-   * 用 `mouseup` 而不是 `click`：壁纸模式下的鼠标转发可能抢走 mousedown，
-   * down / up 不在同一元素上时浏览器不合成 `click`。mouseup 一定收得到。
-   *
-   * 但正因为靠 `mouseup`，必须自己校验「按下与抬起是同一项」：
-   * 从「视频管理」按下、滑到「退出程序」再松手（托盘菜单这种小面板很常见），
-   * 原来会执行抬起那一项 —— 直接把应用退掉。所以记下按下的元素，抬起时比对。
-   */
-  let pressedOn: HTMLElement | null = null
-  el.addEventListener('mousedown', (e) => {
-    if (e.button !== 0) return
-    pressedOn = el
-  })
-  el.addEventListener('mouseup', (e) => {
-    if (e.button !== 0) return
-    const same = pressedOn === el
-    pressedOn = null
-    if (!same) {
-      console.warn('[tray] 按下与抬起不在同一项，忽略这次点击')
-      return
-    }
-    run(entry.current)
-  })
+  onActivate(el, () => run(entry.current))
   listEl.appendChild(el)
   return entry
 })
@@ -362,7 +350,7 @@ seekTrack.addEventListener('pointercancel', finishSeek)
 
 // #region 音量（悬停出条 + 可拖动；按钮点了静音）
 
-let volDragging = false
+let volumePointer: number | null = null
 let volValue = 70
 /** 最后一个非零音量：静音按钮点一下要有立刻的图标/数字反馈 */
 let lastNonZeroVol = 70
@@ -391,8 +379,8 @@ const volumeFromEvent = (e: PointerEvent): number => {
 }
 
 volumeTrack.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0) return
-  volDragging = true
+  if (e.button !== 0 || volumePointer !== null) return
+  volumePointer = e.pointerId
   volValue = volumeFromEvent(e)
   try {
     volumeTrack.setPointerCapture(e.pointerId)
@@ -402,23 +390,25 @@ volumeTrack.addEventListener('pointerdown', (e) => {
   paintVolume(volValue, false)
 })
 volumeTrack.addEventListener('pointermove', (e) => {
-  if (!volDragging) return
+  if (volumePointer !== e.pointerId) return
   volValue = volumeFromEvent(e)
   paintVolume(volValue, false)
   run('volume', volValue)
 })
 const finishVolume = (e: PointerEvent): void => {
-  if (!volDragging) return
-  volDragging = false
+  if (volumePointer !== e.pointerId) return
+  volumePointer = null
   try {
     volumeTrack.releasePointerCapture(e.pointerId)
   } catch {
     /* 忽略 */
   }
+  if (volValue > 0) lastNonZeroVol = volValue
   run('volume', volValue)
 }
 volumeTrack.addEventListener('pointerup', finishVolume)
 volumeTrack.addEventListener('pointercancel', finishVolume)
+volumeTrack.addEventListener('lostpointercapture', finishVolume)
 
 /**
  * 滚轮调音量（鼠标停在音量按钮上时 —— 也就是那条横条显示着的时候）
@@ -433,7 +423,7 @@ volumeWrap.addEventListener(
   'wheel',
   (e) => {
     e.preventDefault()
-    if (volDragging) return
+    if (volumePointer !== null) return
     if (!e.deltaY) return
     const next = Math.min(
       100,
@@ -455,8 +445,7 @@ volumeWrap.addEventListener(
  * 菜单**不收起**（静音属于 KEEP_MENU_OPEN），所以能立刻看到图标与数字变化；
  * 这里先按本地状态画一下（乐观更新），主进程推回权威状态后会再对齐。
  */
-volumeBtn.addEventListener('mouseup', (e) => {
-  if (e.button !== 0) return
+onActivate(volumeBtn, () => {
   const muted = volumeBtn.className.includes('icon-sound-off')
   if (muted) paintVolume(lastNonZeroVol || 70, false)
   else paintVolume(0, true)
@@ -469,10 +458,7 @@ volumeBtn.addEventListener('mouseup', (e) => {
 
 const bind = (el: HTMLElement, action: TrayMenuAction, title?: string): void => {
   if (title) el.title = title
-  el.addEventListener('mouseup', (e) => {
-    if (e.button !== 0) return
-    run(action)
-  })
+  onActivate(el, () => run(action))
 }
 bind(prevBtn, 'prev', '上一首')
 bind(playBtn, 'playControl')
@@ -496,9 +482,12 @@ const apply = (state: TrayMenuState): void => {
   playBtn.title = state.paused ? '播放' : '暂停'
   modeBtn.className = `iconfont ${MODE_ICONS[state.loopModeIndex] ?? MODE_ICONS[0]}`
   modeBtn.title = `当前：${state.loopModeName}（点击切换）`
-  volValue = state.volume
-  if (state.volume > 0) lastNonZeroVol = state.volume
-  if (!volDragging) paintVolume(state.volume, state.muted)
+  // 进度推送可能带着旧音量。拖动期间显示值和松手要提交的值都以指针为准。
+  if (volumePointer === null) {
+    volValue = state.volume
+    if (state.volume > 0) lastNonZeroVol = state.volume
+    paintVolume(state.volume, state.muted)
+  }
   if (!seeking) paintSeek(ratioOf(state), state.position, state.duration)
   paintAb(state)
   renderList(state)

@@ -343,6 +343,9 @@ export const dropActions: ThisType<DropContext> = {
     if (pane) {
       const result = await electronApi.importMusicIntoPlaylist(pane.id, url);
       await this.playlistsStore.load();
+      if (this.queueStore.mode === 'mv' && pane.id === this.playlistsStore.currentId) {
+        await this.queueStore.reloadCurrentPlaylistSongs();
+      }
       ElMessage.success(
         result.kind === 'song'
           ? result.added
@@ -417,7 +420,7 @@ export const dropActions: ThisType<DropContext> = {
             (preview.skipped > 0 ? `，跳过 ${preview.skipped} 个不支持的条目` : ''),
         );
       }
-      await this.uiStore.loadBrowseList();
+      await this.queueStore.refreshVideoQueue(pane.id);
       return;
     }
     const { record, skipped, existed } = await this.videoListsStore.add(
@@ -429,7 +432,6 @@ export const dropActions: ThisType<DropContext> = {
       `${existed ? '已同步' : '已导入'}《${record.name}》${record.itemCount ?? ''} 条` +
         (skipped > 0 ? `（跳过 ${skipped} 个不支持的条目）` : ''),
     );
-    await this.uiStore.loadBrowseList();
     /** 还是同一个列表就接着上次那条播（位置在 playback_state.source_index） */
     const playback = await electronApi.getPlaybackSource();
     const index = playback.kind === 'ov' && playback.id === record.id ? playback.index : 0;
@@ -449,7 +451,6 @@ export const dropActions: ThisType<DropContext> = {
       pane?.id ?? '',
     );
     ElMessage.success(`已加入《${listName}》，正在播放`);
-    await this.uiStore.loadBrowseList();
     await this.queueStore.onVideoListPlay(listId, 0);
   },
 
@@ -501,7 +502,6 @@ export const dropActions: ThisType<DropContext> = {
         `已加入《${listName}》${items.length} 个文件，正在播放` +
           (skipped.length > 0 ? `（跳过 ${skipped.length} 个）` : ''),
       );
-      await this.uiStore.loadBrowseList();
       await this.queueStore.onVideoListPlay(listId, 0);
   
       /**
@@ -557,7 +557,7 @@ export const dropActions: ThisType<DropContext> = {
       );
     }
     /** 列表里那一列时长要跟着变（只在用户正看着这个列表时才重读） */
-    if (changed && this.uiStore.browseVideoListId === listId) await this.uiStore.loadBrowseList();
+    if (changed) await this.queueStore.refreshVideoQueue(listId);
   }
 };
 

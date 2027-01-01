@@ -31,7 +31,8 @@
  */
 import api from '@/api/electron'
 import { DashSession } from '@/utils/dashPlayer'
-import type { DashStreamsPayload, QualityOptionsPayload } from '@common/types/ipc'
+import type { DashStreamsPayload, QualityOptionsPayload, ResolveFailureCode } from '@common/types/ipc'
+import { ResolveError, failureReason } from './playbackIssue'
 import type { PlaylistSong, VideoListItem } from '@common/types/playlist'
 import { toCacheKey } from '@common/types/playlist'
 import type { BiliVideo, VideoElement } from '@/types/app'
@@ -56,16 +57,17 @@ export interface ResolvedStream {
   audioQualityDesc: string
   options: QualityOptionsPayload | null
   isLocal: boolean
-  /**
-   * 这首歌的候选视频（视频条目恒为空数组）
-   *
-   * MV 的「视频列表」面板读它；OV 下这个面板装的是合集本身，不看这个字段。
-   */
-  candidates: BiliVideo[]
+  /** 仅初次搜索或续播时提供。之后由队列维护，不随清晰度、线路切换回写。 */
+  candidates?: BiliVideo[]
+  /** 临时替代不覆盖记住的版本，也不沿用原版的秒数。 */
+  temporary?: boolean
 }
 
 /** 解析时的一次性开关（重新解析 / 降级时会带上） */
 export interface LoadOptions {
+  seekTo?: number
+  /** 启动时读取的进度只适用于这个版本。 */
+  resumeBvid?: string
   /** 跳过缓存，强制重新联网解析地址 */
   skipCache?: boolean
   /** 强制 durl（dash 播不动时用） */
@@ -74,13 +76,7 @@ export interface LoadOptions {
   qn?: number
   /** 指定音质 */
   audioId?: number
-  /**
-   * 这次解析的候选视频（歌才有）
-   *
-   * 只给「候选已经在调用方手里」的路径用 —— 目前就是续播：那边为了挑
-   * 「上次播的那个视频」本来就要搜一次，搜索结果直接带进来，引擎就不用
-   * 退回去吃 `current.candidates` 那份空的（见 `playCandidate` 里的说明）。
-   */
+  /** 续播时已查到的版本列表。 */
   candidates?: BiliVideo[]
 }
 
@@ -109,11 +105,11 @@ export interface PlaybackHost {
   /** 没有可播的内容（搜索无结果 / 全被过滤规则挡掉） */
   onEmpty(item: PlayItem, filtered: boolean): void
   /** 解析失败（网络 / 风控 / 地址取不到） */
-  onError(item: PlayItem, err: unknown): void
-  /** 本地文件不在了：交给界面弹「重新定位 / 从列表移除」 */
-  onLocalMissing(bvid: string, filePath: string): void
+  onError(item: PlayItem, err: unknown, stage?: 'candidate' | 'fallback'): void
+  onFallback(): void
+  onStartFailed(): void
   /** 把一次网络请求包起来（实现方用它做 netBusy 计数、禁用控制栏） */
-  withNet<T>(fn: () => Promise<T>): Promise<T>
+  withNet<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T>
   /**
    * 「下一条 / 上一条」是哪个下标
    *
@@ -136,6 +132,17 @@ export class PlaybackEngine {
   private host: PlaybackHost
   /** 当前这条的令牌；切走 / 停止都会让旧令牌作废 */
   private token = 0
+  private pending = new AbortController()
+
+  private beginRequest(): number {
+    this.pending.abort()
+    this.pending = new AbortController()
+    return ++this.token
+  }
+
+  private request<T>(fn: () => Promise<T>): Promise<T> {
+    return this.host.withNet(fn, this.pending.signal)
+  }
   private dashSession: DashSession | null = null
   /** 本会话是否放弃 dash（连续失败两次后置位） */
   private dashDisabled = false
@@ -144,6 +151,7 @@ export class PlaybackEngine {
   private current: ResolvedStream | null = null
   /** 上一次解析用的开关（`fallbackToDurl` 要沿用 qn/audioId） */
   private lastOptions: LoadOptions = {}
+  private fallbackPending: ResolvedStream | null = null
 
   constructor(host: PlaybackHost) {
     this.host = host
@@ -191,30 +199,17 @@ export class PlaybackEngine {
    *  - dash 退 durl、登录后按新登录态重取、卡顿后跳过缓存重试；
    *  - 续播时按 `song_meta.selected_bvid` 起播。
    *
-   * 候选列表沿用上一份（`this.current.candidates`）：换清晰度又不是换歌，
-   * 重搜一次只会把用户正在看的列表刷掉。
+   * 只解析给定 BV。候选列表属于队列，引擎不回写先前保存的快照。
    */
   async playCandidate(bvid: string, options: LoadOptions = {}): Promise<boolean> {
-    const item = this.current?.item ?? this.host.queue()[this.host.index()]
-    if (!item) return false
-    /**
-     * 候选列表：这次调用可以带一份进来
-     *
-     * ★ 不带的话会掉进一个很隐蔽的坑：续播时调用方搜完直接把候选铺到界面上，
-     * 但引擎这边的 `current` 还是 null（刚启动）——于是这条流 `candidates` 为空，
-     * 界面记的是「有列表」、引擎记的是「没列表」。等用户点列表里另一个视频，
-     * 这里读到 `current.candidates` 还是空的，宿主的 `onStream` 就把界面那份
-     * 列表**清空**了：视频列表突然变空。
-     *
-     * 不从 `lastOptions` 透传：那个是「重新解析/降级」的默认参数，候选属于
-     * 这一次调用的入参，混进去会让下一次换源沿用别的歌的列表。
-     */
-    const { candidates: seeded, ...rest } = options
-    const token = ++this.token
+    const item = this.host.queue()[this.host.index()]
+    if (!item || (isVideoItem(item) && item.bvid !== bvid)) return false
+    const { candidates, ...rest } = options
+    const token = this.beginRequest()
     this.lastOptions = rest
     try {
       const cacheKey = isVideoItem(item) ? '' : toCacheKey(item)
-      const res = await this.host.withNet(() =>
+      const res = await this.request(() =>
         api.resolveVideoUrl(
           bvid,
           cacheKey,
@@ -225,9 +220,8 @@ export class PlaybackEngine {
         ),
       )
       if (token !== this.token) return false
-      this.throwIfBroken(bvid, res)
-      const candidates = seeded && seeded.length > 0 ? seeded : this.current?.candidates ?? []
-      const picked = candidates.find((c) => c.bvid === bvid)
+      this.throwIfBroken(res)
+      const picked = candidates?.find((c) => c.bvid === bvid)
       const stream: ResolvedStream = {
         key: keyOf(item),
         item,
@@ -244,6 +238,7 @@ export class PlaybackEngine {
         options: res.options ?? null,
         isLocal: res.isLocal === true,
         candidates,
+        temporary: this.current?.bvid === bvid && this.current.temporary,
       }
       this.current = stream
       this.host.onStream(stream)
@@ -251,14 +246,14 @@ export class PlaybackEngine {
       return true
     } catch (err) {
       if (token !== this.token) return false
-      if (err instanceof CancelledByFix) return false
-      this.host.onError(item, err)
+      this.host.onError(item, err, options.noDash ? 'fallback' : 'candidate')
       return false
     }
   }
 
   /** 停掉当前的流（不碰界面状态，界面自己清） */
   stop(): void {
+    this.pending.abort()
     this.token += 1
     this.current = null
     this.stopDash()
@@ -297,17 +292,21 @@ export class PlaybackEngine {
    * 否则每切一首歌都要白跑一次 dash。
    */
   fallbackToDurl(): void {
+    const source = this.current
+    if (!source || this.fallbackPending === source) return
+    this.fallbackPending = source
+    this.host.onFallback()
+    this.host.rememberSeek?.()
     this.stopDash()
     this.dashFailures += 1
     if (this.dashFailures >= 2) {
       this.dashDisabled = true
       console.warn('[player] dash 连续失败，本会话改用 durl')
     }
-    const bvid = this.current?.bvid
-    if (!bvid) return
-    // 换 durl 会重新加载视频，让宿主先把进度记下来接着播
-    this.host.rememberSeek?.()
-    void this.playCandidate(bvid, { skipCache: true, noDash: true })
+    const bvid = source.bvid
+    void this.playCandidate(bvid, { skipCache: true, noDash: true }).finally(() => {
+      if (this.fallbackPending === source) this.fallbackPending = null
+    })
   }
 
   /**
@@ -349,15 +348,17 @@ export class PlaybackEngine {
     item: PlayItem,
     options: LoadOptions,
   ): Promise<boolean> {
-    const token = ++this.token
+    const token = this.beginRequest()
     this.lastOptions = options
 
     // 先让界面切到这一条（清旧状态、写下标）—— 搜索可能要一两秒，
     // 这段时间里界面显示的应该是新条目，而不是上一条的残影。
+    this.current = null
+    this.stopDash()
     this.host.onSwitch(index, item)
 
     try {
-      const stream = await this.resolve(item, options)
+      const stream = await this.resolve(item, options, token)
       if (token !== this.token) return false
       // `null` = 没有可播的候选，具体提示已由 onEmpty 发出
       if (!stream) {
@@ -371,8 +372,6 @@ export class PlaybackEngine {
     } catch (err) {
       if (token !== this.token) return false
       this.current = null
-      // 「本地文件不在了」已经交给界面弹修复框，不该再叠一条错误提示
-      if (err instanceof CancelledByFix) return false
       this.host.onError(item, err)
       return false
     }
@@ -384,10 +383,10 @@ export class PlaybackEngine {
    * 视频走 `resolveVideoItem`，歌走 `resolveSongItem` —— 唯一的岔路口在这里，
    * 再往下各自是一条直线。
    */
-  private async resolve(item: PlayItem, options: LoadOptions): Promise<ResolvedStream | null> {
+  private async resolve(item: PlayItem, options: LoadOptions, token: number): Promise<ResolvedStream | null> {
     return isVideoItem(item)
-      ? this.resolveVideoItem(item, options)
-      : this.resolveSongItem(item, options)
+      ? this.resolveVideoItem(item, options, token)
+      : this.resolveSongItem(item, options, token)
   }
 
   /**
@@ -400,9 +399,10 @@ export class PlaybackEngine {
   private async resolveVideoItem(
     item: VideoListItem,
     options: LoadOptions,
+    token: number,
   ): Promise<ResolvedStream | null> {
     const bvid = item.bvid
-    const res = await this.host.withNet(() =>
+    const res = await this.request(() =>
       api.resolveVideoUrl(
         bvid,
         // 空 keyword：主进程据此走「按 bvid 直接取地址」那条路，
@@ -414,7 +414,8 @@ export class PlaybackEngine {
         this.audioIdOf(options),
       ),
     )
-    this.throwIfBroken(bvid, res)
+    if (token !== this.token) return null
+    this.throwIfBroken(res)
     const filled = this.durationOfStream(res, item)
     return {
       key: keyOf(item),
@@ -447,102 +448,80 @@ export class PlaybackEngine {
   private async resolveSongItem(
     item: PlaylistSong,
     options: LoadOptions,
+    token: number,
   ): Promise<ResolvedStream | null> {
     const cacheKey = toCacheKey(item)
-    const res = await this.host.withNet(() =>
+    // 续播和普通点歌共用一次请求序列。只在平台明确判定失效后才试备选。
+    let remembered: string | null = null
+    try {
+      remembered = await this.request(() => api.getSelectedBvid(cacheKey))
+    } catch (err) {
+      if (token !== this.token || failureReason(err) === 'TIMEOUT') throw err
+      console.warn('[player] 读取上次选择失败')
+    }
+    if (token !== this.token) return null
+    const res = await this.request(() =>
       api.searchSong(item.name, item.singer ?? '', options.skipCache),
-    )
-    const payload = res.data as
-      | { result?: BiliVideo[]; filtered?: boolean; selectedBvid?: string }
-      | null
+    ).catch((err: unknown) => {
+      const reason = failureReason(err)
+      if (!remembered || reason === 'TIMEOUT' || reason === 'RATE_LIMIT' || reason === 'AUTH_FAILED') throw err
+      return { data: null }
+    })
+    if (token !== this.token) return null
+    const payload = res.data as { result?: BiliVideo[]; filtered?: boolean; selectedBvid?: string } | null
     const candidates = payload?.result ?? []
-    if (candidates.length === 0) {
+    const preferred = remembered || payload?.selectedBvid
+    const order = new Set([...(preferred ? [preferred] : []), ...candidates.map(c => c.bvid)].filter(Boolean))
+    if (!order.size) {
       this.host.onEmpty(item, Boolean(payload?.filtered))
       return null
     }
-
-    /**
-     * 播哪个视频：**优先「上次这首歌播的那个」**
-     *
-     * `song_meta.selected_bvid` 由主进程在每次真正切到某个视频时写库，
-     * 所以这里读到的就是「上次真正在播的那个」。搜索返回体里那份作为兜底
-     * （主进程刚写过库时会带上，省一次 IPC）。
-     */
-    let remembered: string | null = null
-    try {
-      remembered = await api.getSelectedBvid(cacheKey)
-    } catch (err) {
-      console.warn('[player] 读取上次播放的视频失败，用第一个候选', err)
+    let attempts = 0
+    for (const bvid of order) {
+      const video = await this.request(() =>
+        api.resolveVideoUrl(bvid, cacheKey, options.skipCache ?? false,
+          options.noDash || this.dashDisabled, this.qnOf(options), this.audioIdOf(options)),
+      )
+      if (token !== this.token) return null
+      attempts++
+      if (video.code === 'UNAVAILABLE' && attempts < Math.min(order.size, 5)) continue
+      this.throwIfBroken(video)
+      const picked = candidates.find(c => c.bvid === bvid)
+      return {
+        key: keyOf(item), item, bvid, candidates,
+        temporary: Boolean(preferred && preferred !== bvid),
+        videoUrl: video.videoUrl ?? '',
+        dash: video.dash ?? null,
+        title: video.title || picked?.title || titleOf(item),
+        pic: video.pic ?? picked?.pic ?? coverOf(item) ?? '',
+        duration: this.durationOfStream(video, item),
+        quality: video.quality ?? '',
+        qualityDesc: video.qualityDesc ?? '',
+        audioQuality: video.audioQuality ?? '',
+        audioQualityDesc: video.audioQualityDesc ?? '',
+        options: video.options ?? null,
+        isLocal: video.isLocal === true,
+      }
     }
-    const bvid = remembered || payload?.selectedBvid || candidates[0].bvid
-
-    const video = await this.host.withNet(() =>
-      api.resolveVideoUrl(
-        bvid,
-        cacheKey,
-        options.skipCache ?? false,
-        options.noDash || this.dashDisabled,
-        this.qnOf(options),
-        this.audioIdOf(options),
-      ),
-    )
-    this.throwIfBroken(bvid, video)
-
-    // 候选列表里可能查不到这条（历史选择不在本次搜索结果里）→ 取第一个能对上的
-    const picked = candidates.find((c) => c.bvid === bvid) ?? candidates[0]
-    const filled = this.durationOfStream(video, item)
-    return {
-      key: keyOf(item),
-      item,
-      bvid,
-      videoUrl: video.videoUrl ?? '',
-      dash: video.dash ?? null,
-      title: video.title || picked?.title || titleOf(item),
-      pic: video.pic ?? picked?.pic ?? coverOf(item) ?? '',
-      duration: filled,
-      quality: video.quality ?? '',
-      qualityDesc: video.qualityDesc ?? '',
-      audioQuality: video.audioQuality ?? '',
-      audioQualityDesc: video.audioQualityDesc ?? '',
-      options: video.options ?? null,
-      isLocal: video.isLocal === true,
-      candidates,
-    }
+    return null
   }
 
   // #endregion
 
   // #region 内部：错误与时长
 
-  /**
-   * 解析结果的失败分流
-   *
-   * 主进程解析失败时**不抛异常**，而是回 `{ videoUrl: null, error }`。
-   * 三种情况必须分开处理，混在一起会让用户看到错误的提示：
-   *  - 本地文件丢了 → 交界面弹修复入口（不抛，抛了只会变成一条红字）
-   *  - 登录失效 → 一句能照做的提示
-   *  - 其它 → 抛出，走 `onError`
-   */
+  /** 所有失败交由宿主显示原因，包括可重新定位的本地文件。 */
   private throwIfBroken(
-    bvid: string,
     res: {
       videoUrl?: string | null
       dash?: DashStreamsPayload | null
       error?: string
-      code?: 'LOCAL_MISSING' | 'AUTH_FAILED'
+      code?: ResolveFailureCode
       detail?: string
     },
   ): void {
-    if (!res.error || res.videoUrl || res.dash) return
-    if (res.code === 'LOCAL_MISSING') {
-      this.host.onLocalMissing(bvid, res.detail ?? '')
-      // 用一句「取消」标记跳过后续流程：既不弹错误，也不继续挂源
-      throw new CancelledByFix()
-    }
-    if (res.code === 'AUTH_FAILED' || res.error === 'AUTH_FAILED') {
-      throw new Error('某站登录已失效，请重新登录后再试')
-    }
-    throw new Error(res.error)
+    if (res.videoUrl || res.dash) return
+    throw new ResolveError(res.code ?? (res.error === 'AUTH_FAILED' ? 'AUTH_FAILED' : 'RESOLVE_FAILED'))
   }
 
   /**
@@ -591,6 +570,18 @@ export class PlaybackEngine {
    * 2. **`markRaw` 那件事已经不存在了** —— 引擎实例本身由宿主 `markRaw` 持有，
    *    闭包里的 `session` 和字段上的是同一个对象，`!==` 判断可靠。
    */
+  resume(): void {
+    const el = this.host.videoEl()
+    const stream = this.current
+    if (!el || !stream || this.host.isPaused() || this.fallbackPending === stream) return
+    void el.play().catch((err: unknown) => {
+      // 换源、主动暂停、媒体报错分别有自己的处理路径。
+      if (this.current !== stream || this.fallbackPending === stream || this.host.isPaused() || el.error || el.ended) return
+      if (err instanceof Error && err.name === 'AbortError' && !el.paused) return
+      this.host.onStartFailed()
+    })
+  }
+
   private attach(stream: ResolvedStream): void {
     const el = this.host.videoEl()
     if (!el) return
@@ -600,13 +591,13 @@ export class PlaybackEngine {
     if (dash && DashSession.isSupported(dash)) {
       const session = new DashSession(el)
       this.dashSession = session
-      session.start(dash).catch((err) => {
+      session.start(dash).catch(() => {
         // 期间已经换过源（切歌 / 换视频）就忽略这次失败
         if (this.dashSession !== session) return
-        console.warn('[player] dash 播放失败，退回 durl:', err)
+        console.warn('[player] DASH 播放失败，尝试备用线路')
         this.fallbackToDurl()
       })
-      if (!this.host.isPaused()) void el.play().catch(() => {})
+      this.resume()
       return
     }
 
@@ -626,22 +617,9 @@ export class PlaybackEngine {
 
     if (stream.videoUrl) {
       el.src = stream.videoUrl
-      if (!this.host.isPaused()) void el.play().catch(() => {})
+      this.resume()
     }
   }
 
   // #endregion
-}
-
-/**
- * 「本地文件不在了，已经交给界面弹修复框」的内部信号
- *
- * 用它而不是返回 `null`，是为了让 `playItem` 的 catch 认得出来：
- * 这种失败**不该**弹错误提示（用户已经把修复入口点开了）。
- */
-export class CancelledByFix extends Error {
-  constructor() {
-    super('cancelled-by-local-fix')
-    this.name = 'CancelledByFix'
-  }
 }

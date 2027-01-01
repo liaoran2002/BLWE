@@ -8,6 +8,7 @@ import { defineStore } from 'pinia';
 import { isVideoItem, keyOf, titleOf, isSongItem, subtitleOf } from '../types/playItem';
 import type { PlayItem } from '../types/playItem';
 import type { PlaylistSong } from '@common/types/playlist';
+import { songId, isLocalPlaylistId } from '@common/types/playlist';
 import type { BiliVideo, AppData } from '../types/app';
 import { ElMessage } from 'element-plus';
 import electronApi from '../api/electron';
@@ -25,19 +26,16 @@ import { useVideoListStore } from './videoLists';
 export type QueueState = Pick<
   AppData,
   'songs' | 'videoList' | 'videoListKeyword' | 'randomList' | 'currentIndex' | 'currentVideoIndex' | 'MODE' | 'currentMode' | 'videoName' | 'currentKey' | 'listName' | '_ovSkipStreak'
->;
+> & { _sourceRequest: number; _refreshRequest: number };
 
 export const queueState = (): QueueState => ({
+  _sourceRequest: 0,
+  _refreshRequest: 0,
   songs: [] as PlayItem[],
 
   videoList: [],
 
-  /**
-   * `videoList` 属于哪一首歌（缓存键）
-   *
-   * `changeSong` 会立刻把 `songName` 切成新歌，但 `videoList` 要等搜索
-   * 回来才换。用这个字段标明列表的归属，避免拿上一首的视频干新歌的事。
-   */
+  /** 版本列表归属。切换条目时清空，取回结果后再标记。 */
   videoListKeyword: '',
 
   randomList: [],
@@ -183,10 +181,11 @@ export interface QueueActions {
   onPlayFromManager(index: number): Promise<void>;
   onPlaylistSwitch(id: string | null, playIndex?: number): Promise<void>;
   setActiveVideoList(id: string): Promise<void>;
-  onBrowsePlay(index: number): Promise<void>;
+  refreshVideoQueue(id: string): Promise<void>;
   onVideoListPlay(id: string, index: number): Promise<void>;
   onToggleFavorite(bvid: string): Promise<void>;
   loopModeToIndex(mode: AppSetting['player.loopMode']): number;
+  includePlayingVersion(): void;
   onListRefresh(): Promise<void>;
   refreshVideoList(): Promise<void>;
 }
@@ -223,23 +222,42 @@ export const queueActions: ThisType<QueueContext> = {
     return item && !isVideoItem(item) ? item : null;
   },
 
-  /** 把当前播放源的曲目同步到本地播放列表（保留当前下标，越界则归零） */
+  /** 只刷新发生变更的在播列表，管理页的选中状态不参与定位。 */
+  async refreshVideoQueue(id: string): Promise<void> {
+    if (id && id === this.videoListsStore.activeId) await this.reloadCurrentPlaylistSongs();
+  },
+
+  /** 以条目身份找回当前项。排序值和旧下标都不能标识一首歌或一个视频。 */
   async reloadCurrentPlaylistSongs(): Promise<void> {
-    const source = await this.playbackStore.loadPlaybackSource();
-    if (!source) return;
-    const keepIndex = this.currentIndex;
-    this.songs = source.songs;
-    this.listName = source.name;
-    // 曲目变了，随机播放的下标表必须跟着重建：
-    // 否则同步后曲目变少，随机列表里还留着越界下标，「下一首」会拿到 null 静默不动
+    const mode = this.mode;
+    const record = mode === 'ov' ? this.videoListsStore.active : this.playlistsStore.current;
+    if (!record || !this.currentItem) return;
+    const request = ++this._refreshRequest;
+    const previous = this.songs;
+    const items = 'songs' in record ? [...record.songs] : await this.videoListsStore.items(record.id);
+    // 等待读库期间可能已经切换或刷新了队列。
+    if (request !== this._refreshRequest || this.songs !== previous || mode !== this.mode || !this.currentItem) return;
+    if (record.id !== (mode === 'ov' ? this.videoListsStore.activeId : this.playlistsStore.currentId)) return;
+    const playing = this.currentItem;
+    const index = isVideoItem(playing)
+      ? items.findIndex((item) => isVideoItem(item) && item.bvid === playing.bvid)
+      : items.findIndex((item) => isSongItem(item) && songId(item) === songId(playing));
+    this.songs = items;
+    this.listName = record.name;
+    this.currentIndex = index >= 0 ? index : Math.max(0, Math.min(this.currentIndex, items.length - 1));
     this.playbackStore.resetRandomList();
-    // 预热槽位按下标算，曲目一变就全部作废
     this.playbackStore.clearAllWarm();
-    if (this.songs.length === 0) return;
-    if (keepIndex >= this.songs.length) {
-      this.currentIndex = 0;
-      await this.playbackStore.playCurrent();
+    if (index < 0) {
+      // 当前项被移除时由原位置的下一项接替，删空则清理正在播放的状态。
+      this.playbackStore.clearNowPlaying();
+      this.currentKey = '';
+      this.videoList = [];
+      this.videoListKeyword = '';
+      if (items.length) this.playbackStore.playCurrent();
+      return;
     }
+    this.systemStore.saveProgress();
+    this.systemStore.syncTrayState();
   },
 
   /**
@@ -261,11 +279,10 @@ export const queueActions: ThisType<QueueContext> = {
       const resumeTime = this.settingStore.setting['player.resumeOnStart']
         ? source.lastPosition || 0
         : 0;
-      void this.playbackStore.playCurrent(resumeTime > 3 ? resumeTime : 0);
+      void this.playbackStore.playCurrent(resumeTime > 3 ? resumeTime : 0, source.resumeBvid);
       return;
     }
     // 没有任何来源：**不弹管理器**，只提示一行「从哪开始」（点它才打开管理器）
-    await this.uiStore.loadBrowseList();
     this.uiStore.notifyEmptyLibrary();
   },
 
@@ -299,15 +316,9 @@ export const queueActions: ThisType<QueueContext> = {
    *   不传（单纯切歌单 / 拖入导入）才读 `playback_state` 续上次的位置。
    */
   async onPlaylistSwitch(id: string | null, playIndex?: number): Promise<void> {
-    /**
-     * 切到音乐歌单 = 播放源从「视频列表」切回来
-     *
-     * 不清的话 `fromVideoList` 会一直是真：界面按视频列表的文案渲染，
-     * 而 songs 已经是音乐歌单的 —— 两边对不上。
-     */
-    if (this.videoListsStore.activeId) void this.setActiveVideoList('');
+    const request = ++this._sourceRequest;
     if (!id) {
-      // 歌单被删光了
+      void this.setActiveVideoList('');
       this.songs = [];
       this.videoList = [];
       this.videoListKeyword = '';
@@ -328,9 +339,6 @@ export const queueActions: ThisType<QueueContext> = {
       return;
     }
   
-    // 换歌单时把进度重置，避免把上一个歌单的秒数带到新歌单
-    this.songs = [...record.songs];
-    this.listName = record.name;
     /**
      * 起播位置
      *
@@ -342,8 +350,12 @@ export const queueActions: ThisType<QueueContext> = {
     let resumeIndex = typeof playIndex === 'number' ? playIndex : 0;
     if (typeof playIndex !== 'number') {
       const playback = await electronApi.getPlaybackSource();
+      if (request !== this._sourceRequest || record.id !== this.playlistsStore.currentId) return;
       if (playback.kind === 'mv' && playback.id === record.id) resumeIndex = playback.index;
     }
+    void this.setActiveVideoList('');
+    this.songs = [...record.songs];
+    this.listName = record.name;
     this.currentIndex = Math.min(
       Math.max(0, resumeIndex),
       Math.max(0, record.songs.length - 1),
@@ -395,24 +407,6 @@ export const queueActions: ThisType<QueueContext> = {
   },
 
   /**
-   * 列表面板里点了某一条 = 切换播放源并起播
-   *
-   * `browseSongs` 可以是「不是正在播的那一份」，所以不能直接 `playAt(index)`
-   * （那个只改播放队列的下标）。这里按模式各自走一次「换源 + 起播」。
-   */
-  async onBrowsePlay(index: number): Promise<void> {
-    if (this.mode === 'ov') {
-      if (!this.uiStore.browseVideoListId) {
-        this.uiStore.notifyEmptyLibrary();
-        return;
-      }
-      await this.onVideoListPlay(this.uiStore.browseVideoListId, index);
-      return;
-    }
-    await this.onPlayFromManager(index);
-  },
-
-  /**
    * 从视频列表里点某条播放
    *
    * 这是「视频列表 → 播放引擎」的唯一入口：
@@ -423,20 +417,16 @@ export const queueActions: ThisType<QueueContext> = {
   async onVideoListPlay(id: string, index: number): Promise<void> {
     const record = this.videoListsStore.find(id);
     if (!record) return;
-    await this.setActiveVideoList(id);
-  
+    const request = ++this._sourceRequest;
     const songs = await this.videoListsStore.items(id);
+    if (request !== this._sourceRequest) return;
     if (songs.length === 0) {
       ElMessage.warning(`《${record.name}》还没有条目`);
       return;
     }
   
-    /**
-     * 从这里起它就是「正在看的列表」：面板内容与播放队列保持同一份，
-     * 否则点开列表弹窗会停在切换前的那个列表上（看着像点错了）。
-     */
+    void this.setActiveVideoList(id);
     this.uiStore.browseVideoListId = id;
-    this.uiStore.ovSongs = songs;
   
     this.songs = songs;
     this.listName = record.name;
@@ -451,12 +441,6 @@ export const queueActions: ThisType<QueueContext> = {
     this.playbackStore.seekAfterLoadFor = '';
     this.playbackStore.resetRandomList();
     this.playbackStore.clearAllWarm();
-    /**
-     * 不用再手动清零「上次播到第几秒」了
-     *
-     * 秒数现在在 `userData/last_position` 那个小文件里，每秒被播放进度覆盖，
-     * 所以切列表不用再手动清 —— 下一个 `timeupdate` 就会写成新的位置。
-     */
     ElMessage.success(`正在播放《${record.name}》第 ${this.currentIndex + 1} 个视频`);
     await this.playbackStore.playCurrent();
   },
@@ -476,12 +460,12 @@ export const queueActions: ThisType<QueueContext> = {
      * 不能走下面那套「这首歌选哪个 bvid」的逻辑 —— 那是 MV 的语义。
      */
     if (this.mode === 'ov') {
-      const listId = this.uiStore.browseVideoListId;
-      if (!listId || !bvid) return;
-      const current = this.uiStore.ovSongs.find((song) => song.bvid === bvid);
+      const listId = this.videoListsStore.activeId;
+      const current = this.songs.find((item) => isVideoItem(item) && item.bvid === bvid);
+      if (!listId || !current || !isVideoItem(current)) return;
       try {
-        await this.videoListsStore.setFavorite(listId, bvid, !current?.favorites);
-        await this.uiStore.refreshBrowseAfterEdit();
+        await this.videoListsStore.setFavorite(listId, bvid, !current.favorites);
+        await this.refreshVideoQueue(listId);
       } catch (err) {
         ElMessage.error(`收藏操作失败：${this.uiStore.errMsg(err)}`);
       }
@@ -492,6 +476,7 @@ export const queueActions: ThisType<QueueContext> = {
     const isFav = this.favoriteBvids.includes(bvid);
     try {
       const { favorites } = await this.uiStore.withNet(() => electronApi.setFavorite(songName, bvid, !isFav));
+      if (this.mode !== 'mv' || this.currentKey !== songName) return;
       /**
        * 用返回值刷新收藏标记（而不是本地取反）：主进程可能因为
        * 「这条已经不在候选列表里」而新建一行，本地取反就与它不一致了。
@@ -528,41 +513,29 @@ export const queueActions: ThisType<QueueContext> = {
     return idx >= 0 ? idx : this.MODE.read;
   },
 
-  /**
-   * 左上角刷新（两个列表面板共用一个按钮）
-   *
-   * 按**面板里装的是什么**分三种，别按面板名硬套 —— 两个工作区的 `videoList`
-   * 装的东西不同（OV 是一整个合集，MV 是这首歌的备选），刷新动作也就不一样：
-   *  - 歌单（只有 MV）→ 重新同步歌单；
-   *  - OV 的视频列表 → 重新拉这个合集 / 收藏夹；
-   *  - MV 的视频列表 → 重新搜索这首歌（收藏仍在最前面）。
-   */
+  /** 刷新版本只重新搜索当前歌曲。刷新队列只同步在播列表。 */
   async onListRefresh(): Promise<void> {
-    /** ① 歌单：重新同步当前歌单（OV 里没有歌单，这个分支只在 MV 走到） */
-    if (this.uiStore.listType === 'songList') {
+    if (this.uiStore.listType === 'versions') {
+      if (this.mode === 'mv') await this.refreshVideoList();
+      return;
+    }
+    if (this.mode === 'mv') {
       const id = this.playlistsStore.currentId;
       if (!id) return;
+      if (isLocalPlaylistId(id)) {
+        ElMessage.info('本地歌单没有远端来源，不需要同步');
+        return;
+      }
       try {
         const results = await this.playlistsStore.sync([id]);
         await this.systemStore.reportSyncResults(results, '同步');
-        await this.reloadCurrentPlaylistSongs();
       } catch (err) {
         ElMessage.error('同步失败：' + this.uiStore.errMsg(err));
       }
       return;
     }
-    /**
-     * ② OV 的视频列表 = 当前这一列：**重新拉列表**（不是重新搜索）
-     *
-     * 语义差别很大：这里一条请求打的是某站的收藏夹/合集接口，
-     * 回来的是「这个列表现在有哪些视频」。搜索结果那套过滤 / 打分
-     * 对列表条目完全不适用（见方案 4.4）。
-     *
-     * 刷的是**正在看的那份**（`browseVideoListId`）而不是「正在播的」——
-     * 切模式后两者可能不是同一个，刷错列表会让用户以为同步没生效。
-     */
     if (this.mode === 'ov') {
-      const videoListId = this.uiStore.browseVideoListId;
+      const videoListId = this.videoListsStore.activeId;
       if (!videoListId) return;
       const record = this.videoListsStore.find(videoListId);
       if (record?.kind === 'local') {
@@ -579,15 +552,22 @@ export const queueActions: ThisType<QueueContext> = {
               (r.skipped ? `（跳过 ${r.skipped} 个）` : ''),
           );
         }
-        // 条目可能变了（还可能因置顶重排）：重载浏览列表并按 bvid 重定位播放位置
-        await this.uiStore.refreshBrowseAfterEdit();
+        await this.refreshVideoQueue(videoListId);
       } catch (err) {
         ElMessage.error('同步失败：' + this.uiStore.errMsg(err));
       }
-      return;
     }
-    /** ③ MV 的视频列表 = 这首歌的备选：重新搜索 */
-    await this.refreshVideoList();
+  },
+
+  /** 重新搜索未返回正在播放的版本时，仍保留它，方便用户识别和切回。 */
+  includePlayingVersion(): void {
+    const bvid = this.playbackStore.currentBvid;
+    if (this.mode !== 'mv' || !bvid) return;
+    const index = this.videoList.findIndex((item) => item.bvid === bvid);
+    if (index < 0) {
+      this.videoList.unshift({ bvid, title: this.videoName || bvid, pic: this.playbackStore.videoPic || null });
+    }
+    this.currentVideoIndex = Math.max(0, index);
   },
 
   /**
@@ -604,11 +584,11 @@ export const queueActions: ThisType<QueueContext> = {
     try {
       const res = await this.uiStore.withNet(() => electronApi.searchSong(parts.song, parts.singer, true));
       const videos = (res.data as { result?: BiliVideo[] } | null)?.result ?? [];
+      if (this.currentKey !== songName || this.mode !== 'mv') return;
       this.videoList = videos;
       this.videoListKeyword = songName;
-      // 当前播放的视频可能还在列表里（下标要跟着更新），也可能被搜没了
-      this.currentVideoIndex = this.videoList.findIndex((v) => v.bvid === this.playbackStore.currentBvid);
-      ElMessage.success(`已重新搜索《${songName}》，找到 ${this.videoList.length} 个视频`);
+      this.includePlayingVersion();
+      ElMessage.success(`已重新搜索《${songName}》，找到 ${videos.length} 个视频`);
     } catch (err) {
       ElMessage.error(`重新搜索失败：${this.uiStore.errMsg(err)}`);
     }

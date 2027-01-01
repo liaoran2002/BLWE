@@ -38,7 +38,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       # Electron 的二进制（~100MB）和 NSIS 工具每次重新下会很慢，缓存住
@@ -55,6 +55,12 @@ jobs:
 
       - name: 类型检查
         run: npm run typecheck
+
+      - name: 播放与界面回归
+        run: npm run test:playback
+
+      - name: 壁纸与托盘回归
+        run: npm run test:wallpaper
 
       # dist = electron-vite 构建 → protect（字节码/混淆/加密）→ electron-builder → 生成指纹
       - name: 打包 + 生成指纹

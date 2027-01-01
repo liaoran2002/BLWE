@@ -4,6 +4,7 @@
 >
 > - 想看架构 / 数据流 / 踩坑记录 → [ARCHITECTURE.md](ARCHITECTURE.md)
 > - 想看怎么用 → [README.md](README.md)
+> - [播放规则](MV-OV.md)
 >
 > 阅读顺序建议：先看 [第一部分（文件职责）](#%E7%AC%AC%E4%B8%80%E9%83%A8%E5%88%86%E6%AF%8F%E4%B8%AA%E6%96%87%E4%BB%B6%E8%B4%9F%E8%B4%A3%E4%BB%80%E4%B9%88) 建立地图，
 > 再看 [第二部分（功能实现）](#%E7%AC%AC%E4%BA%8C%E9%83%A8%E5%88%86%E6%AF%8F%E9%A1%B9%E5%8A%9F%E8%83%BD%E6%80%8E%E4%B9%88%E5%AE%9E%E7%8E%B0%E7%9A%84) 把跨文件的链路串起来。
@@ -36,7 +37,7 @@
 - [12. 定时暂停 / 定时关闭](#12-%E5%AE%9A%E6%97%B6%E6%9A%82%E5%81%9C--%E5%AE%9A%E6%97%B6%E5%85%B3%E9%97%AD)
 - [13. 缓存与过期](#13-%E7%BC%93%E5%AD%98%E4%B8%8E%E8%BF%87%E6%9C%9F)
 - [14. 打包与代码保护](#14-%E6%89%93%E5%8C%85%E4%B8%8E%E4%BB%A3%E7%A0%81%E4%BF%9D%E6%8A%A4)
-- [15.某站视频列表（导入 → 播放 → 续播）](#15-b-%E7%AB%99%E8%A7%86%E9%A2%91%E5%88%97%E8%A1%A8%E5%AF%BC%E5%85%A5--%E6%92%AD%E6%94%BE--%E7%BB%AD%E6%92%AD)
+- [15. 视频列表导入、播放与续播](#15-视频列表导入播放与续播)
 
 ---
 
@@ -46,9 +47,8 @@
 
 ### `index.ts` —— 主进程入口与总装配
 
-**职责**：编排启动顺序，持有主窗口 / 登录窗口 / 自绘托盘菜单窗口的生命周期，
-维护「应用层模拟全屏」与「桌面壁纸模式」两套状态机，管理托盘，
-响应显示器变化，响应配置变化（宽高比 / 过期清理 / 开机启动），退出前 flush 配置与歌单。
+主入口编排启动顺序，管理主窗口和登录窗口，连接全屏、壁纸和托盘模块。
+它还监听显示器和配置变化，退出前将配置和歌单写入磁盘。
 
 **启动顺序即契约**（顺序错了会出真问题）：
 
@@ -63,7 +63,7 @@
 ⑤ applyAutoLaunch()            ← 按设置写系统启动项（每次启动都重写，见下）
 ⑥ installProtectedProtocol()   ← 必须在建窗之前
 ⑦ registerIpcHandlers({...20 个能力})
-⑧ createMainWindow() + createTray()
+⑧ createMainWindow() + tray.start()
 ⑨ watchDisplayChanges() + grabCookiesSilently()
 ```
 
@@ -102,15 +102,8 @@
   - 拖动：`startWindowDrag` 在 `isFullScreen` 时直接返回 `null`，
     渲染层 `onTitlebarMouseDown` / `onTitlebarDblClick` 也跳过全屏，
     `win:maximize` 在全屏下不再响应。退出全屏只走 F / Esc / 右下角按钮。
-- **壁纸模式唯一入口 `setWallpaperMode(want)`**：用 `wallpaperWant` + `wallpaperBusy`
-  实现**串行 + 合并**（以最后一次目标为准）。进入时**先置 `wallpaperAttached = true`
-  再 attach**（宁可多摘一次，不能漏摘），失败无条件回滚。
-- **`wallpaperEnabled` 与 `wallpaperAttached` 分开**：`SetParent` 不可逆 ——
-  一旦执行窗口就已离开正常窗口层，哪怕后续失败、标志被翻回 false，也**必须**摘回来。
-- **`restoreWindow()` 三条件取或**：`wallpaperEnabled || wallpaperAttached ||
-  isAttachedToWallpaper(win)` —— 不看标志，直接问系统，所以状态漂移也能救回来。
-- **自绘托盘菜单**：独立置顶窗口（208 宽、frameless/transparent、`screen-saver` 层级）。
-  每次弹出都**重装 120ms 兜底定时器**，因为页面「高度没变就不回报」。
+- [窗口几何](electron/main/windowGeometry.ts) 管理全屏和还原点，[壁纸控制器](electron/main/wallpaperMode.ts) 负责挂载和脱离。只有确认恢复成功后才解锁或弹出管理面板。
+- [托盘控制器](electron/main/tray.ts) 维护图标、提示和播放状态。[自绘菜单窗口](electron/main/trayMenu.ts) 管理显示位置和收起时机。窗口宽 208，使用不透明背景、无边框和 `screen-saver` 置顶层级。
 - **两个 `webRequest` 钩子**：注入 `Referer`（跳过登录窗口自己的请求）、
   媒体域 CORS 统一覆写（**必须大小写不敏感地先删再加**）。
 - **开机自动启动 `applyAutoLaunch()`**（设置 `common.autoLaunch`，默认关）：
@@ -131,7 +124,7 @@
 | attach 失败时回滚没 `SetParent` 回来 | 窗口永久留在桌面层且不可见，托盘也救不回来 |
 | `grabCookiesSilently` 没有硬超时 | 该隐藏窗口在世则 `window-all-closed` 不触发，**用户再也无法关窗退出** |
 | ACAO 大小写 | 直接赋大写 key 等于又加一条，浏览器判非法，报错从 1 条变 20 条 |
-| 主窗口关了但 `trayMenuWindow` 没收 | `window-all-closed` 永不触发，进程留在后台 |
+| 主窗口关闭时遗漏 `tray.disposeMenu()` | 隐藏菜单会阻止 `window-all-closed`，进程留在后台 |
 | 拔屏后还原点落在不存在的坐标 | 退出全屏后窗口跑到屏幕外，点托盘也救不回来 |
 
 ### `ipcHandlers.ts` —— IPC 注册总入口
@@ -189,6 +182,8 @@ return { info, songs, total, page, limit, source, id }
 > 而报错点在主进程里，排查时完全想不到是「页面量了个坏高度」。
 
 ### `biliApi.ts` —— 某站接口封装
+
+[biliApi.ts](electron/main/biliApi.ts) 保留公共导出与视频解析。[request.ts](electron/main/bili/request.ts) 集中维护平台请求、错误类型和登录缓存。[search.ts](electron/main/bili/search.ts) 处理搜索与降级，[lists.ts](electron/main/bili/lists.ts) 负责列表识别、分页和订阅。
 
 **职责**：登录态（nav）、WBI 签名、搜索、view、playurl。
 纯「取数据」层，**不做过滤排序、不读设置、不碰缓存**。
@@ -280,7 +275,7 @@ return { info, songs, total, page, limit, source, id }
 
 **职责**：数据层的唯一入口 —— 连接、PRAGMA、建表 SQL、schema 指纹闸门、事务包装。
 
-**八表两视图四索引**：
+**九张表、两个视图和五个显式索引**
 
 | 表 / 视图 | 内容 |
 | :--- | :--- |
@@ -289,10 +284,10 @@ return { info, songs, total, page, limit, source, id }
 | `playlist_songs` | 歌单 ⨯ 歌曲的**成员关系 + 顺序**，PK `(playlist_id, ord)`，只有 `song_id` |
 | `song_videos` | **候选关系**：哪首歌的候选里有它 / 排第几 / 收藏没有；PK `(search_key, bvid)`；另有 `title_hl` 存带 `<em>` 的标题 |
 | `videos` | **视频实体 + 播放地址**，PK `bvid`，全局一份（同一个 bvid 被两首歌引用也只存一份 dash） |
-| `song_meta` | 每首歌的 `selected_bvid` + `search_login_state`，PK `search_key` |
+| `song_meta` | 每个搜索键的 `selected_bvid` 和 `search_login_state`，主键为 `search_key` |
 | `videolists` | **某站视频列表**（`bv_fav_123` / `bv_season_789` / `bv_space_<mid>`）：kind（fav / season / series / **space**）/ source_id / mid / name / **item_count（远端总数）** / **loaded_page（已加载到第几页）** / **has_more（接口说还有下一页吗）** / **skipped_total（累计跳过的条目数）** / **sync_mode + sync_interval_ms**（和歌单同一套三档策略）/ **sort_order**；**播放位置不在这里** |
 | `playback_state` | **单行表**（`id` 恒为 1）：`source_kind`（`ov` / `mv`）+ `source_id` + `source_index`，回答「上次在播哪条线的哪个列表的第几条」。秒数不在这里 —— 在 `userData/last_position` 文件 |
-| `videolist_items` | 列表成员 + 顺序，PK `(list_id, ord)` |
+| `videolist_items` | 列表成员、顺序和收藏。主键为 `(list_id, bvid)`，`ord` 只用于排序 |
 | `song_videos_view` | **视图**：把 `song_videos` ⨯ `videos` 还原成**旧 `videos` 的 15 列形状**（旧读路径一行不用改） |
 | `videos_meta` | **视图**：`song_videos_view` 去掉全部地址列的只读投影（列表类读取走它，省 27 KB/行） |
 
@@ -366,29 +361,9 @@ lx 的 `my_list_music_info` 仍然**按歌单各存一份**（实测 684 行 / 6
   读全列 **9.6 ms** vs 只读视图 **0.64 ms**，**差 15 倍**。
   视图在 SQLite 里是「查询重写」不是物化，不会读未引用的列。
   附带好处：视图**默认只读**（SQLite 拒绝 UPDATE 视图），写操作只能走明确的 UPDATE。
-- **`schemaFingerprint()` 替代手写 `SCHEMA_VERSION`**：
-  `sha256(CREATE_TABLES_SQL)` 前 4 字节 `& 0x7fffffff` 写进 `PRAGMA user_version`。
-
-  > 手写常量当闸门时，改表忘了 +1 就会出现「旧库带旧列结构跑起来、
-  > 在某个查询上报错」—— 运行时才炸，最难查。改哈希后「忘了升版本」不可能再发生。
-- **不做迁移**：本项目只有一个用户、数据层从未发布过。指纹不匹配就
-  **把库里所有表 / 视图都 DROP 掉再重建**（数据清空，**从不写迁移代码**）。
-
-  > 例外是**「只加列 / 只加表」**（`patchAdditiveColumns` + `patchAdditiveTables`）：
-  > 加列加表都不搬数据、风险最低，而代价是清空用户手里的列表和播放位置 —— 不值。
-  > 所以指纹对不上时先把 `ADDITIVE_COLUMNS` 里缺的列 `ALTER TABLE` 上去、
-  > 把 `ADDITIVE_TABLES` 里缺的表 `CREATE TABLE` 出来，补成功就把指纹推到新值、**保留数据**。
-  >
-  > ⚠️ **两个补丁必须都跑，不能短路**：一次升级可能同时是「一张新表 + 两列」
-  > （`playback_state` + 一个 `last_position`），只补到一样就推指纹，另一处结构会永远缺。
-  > 和它对称的还有 `patchDroppedColumns`：**删列**（SQLite 3.35+ 的 `DROP COLUMN`）也能就地做，
-  > 不为一个自己加的列去清空 800 条条目。
-  >
-  > 补列完还会按「本地条数 ≥ 远端总数」把已经加载完的列表标成 `has_more = 0`，
-  > 顺手把差额记进 `skipped_total`，否则升级后那些列表会白挂一行「继续加载」。
-  > 其余结构变化（改类型 / 删列）仍然丢弃重建，那两张名单也必须跟着清空。
-  > 本轮删 `last_index` 就没往 `DROP_COLUMNS` 里加条目：库是手动 `ALTER TABLE`
-  > + `PRAGMA user_version` 一次性对齐的，代码里不写这种只跑一次的搬运。
+- **结构升级**。`schemaFingerprint` 对归一化后的建表语句计算指纹，写入 `PRAGMA user_version`。`migrateSchema` 先识别需拆分的旧视频表。空库直接建表，其他已有库在指纹不匹配时尝试以下补丁。
+  - `patchAdditiveTables` 补表，`patchAdditiveColumns` 补列，`patchDroppedColumns` 删除指定旧列。三项都会检查，避免只应用第一项。
+  - 有补丁生效时更新指纹。无适用补丁时仍可能丢弃并重建表和视图，导致列表和偏好丢失。只使用隔离数据验证。
 
   > ⚠️ **DROP 清单是动态取的，不是手写的**：早先手写一份
   > 「`DROP VIEW videos_meta; DROP TABLE videos; DROP TABLE song_meta; …`」，
@@ -416,27 +391,17 @@ lx 的 `my_list_music_info` 仍然**按歌单各存一份**（实测 684 行 / 6
 
 **本轮改造（拆表之后）**：
 
-- **读走视图**：列表类读取一律查 `videos_meta`（不含地址列）；只有「解析前要判断地址
-  还能不能用」那条路查 `song_videos_view` 的全列（`getVideoAddress` / `getVideoRow`）。
-  两者差 15 倍（9.6 ms vs 0.64 ms，300 行候选）。
-- **写拆两张**：展示字段 + `ord` / `favorites` / `title_hl` 写 `song_videos`，
-  标题 / 封面 / 作者 / 时长 / 地址写 `videos`（`ON CONFLICT(bvid)` 更新）。
-- **`clearAll` 不动 `videolists`**：那是「用户导入的列表」，不是缓存；
-  清缓存只清 `song_videos` / `videos` / `song_meta`。
-  > 里面那句 `DELETE FROM song_videos` 会**顺带清掉历史遗留的 `bv:` 假关系行** ——
-  > 视频条目以前在 `song_videos` 里占一行 `bv:<bvid>`，这套设计已经删了，但老库里可能还有残行。
-- **孤儿 GC**：删关系行后，`videos` 里没有任何 `song_videos` 引用的实体由 GC 回收
-  （但现在多了一层保险：被 `videolist_items` 引用的**绝不回收**）。
+- **读取**。`videos_meta` 提供候选元数据。`getVideoAddress(bvid)` 直接查 `videos` 的一行地址，OV 无需先查歌曲候选。
+- **写入**。每个搜索键的顺序、收藏、高亮标题在 `song_videos`。标题、封面、作者、时长和地址在 `videos`，同一 BV 共用。
+- **清理过期**。`prune` 清除过期的在线地址并回收无引用的实体。歌曲候选、视频列表项和已选 BV 都算引用。
+- **清空地址**。`SettingsDialog.vue` 的 `clearCache` 先确认再调用 `clearAll`。成功后清除预热槽，刷新统计。取消不执行，返回 `false` 或异常都提示失败。保留手动添加的版本、收藏、选择和本地文件路径。
 
 **★ `save(keyword, data)` 是本文件最容易出错的地方（DELETE + INSERT）**：
 
 1. 空 result 直接返回 false（不写）
 2. 按 bvid 去重丢空，只留第一次出现的位置（**顺序权威在调用方**）
 3. **在 `save` 内部重新读一次库**（不用调用方的旧快照）
-4. **地址列如何保留**：DELETE 之后整批重插，而新搜索结果里**根本没有地址**
-   （搜索接口只给标题/封面/时长），唯一来源就是旧行 → `insertRow` 把旧行的
-   地址列原样写回。**列清单是全量的** —— 少写一个地址列，对应那种地址
-   就会在每次刷新列表时被清成 NULL
+4. 仅重建当前搜索键的候选关系。视频实体按 BV 写入元数据，保留已有播放地址。
 5. **收藏如何保住（`orphans`）**：`favorites === 1 && !seen` 的行补在**列表最后**
 6. **`favorites` 只认库里的旧值**（`old?.favorites ?? 0`）
 7. 入参没带的展示字段**回落旧值**，避免把好数据抹成空
@@ -452,9 +417,7 @@ lx 的 `my_list_music_info` 仍然**按歌单各存一份**（实测 684 行 / 6
 ① 避免互相覆盖（解析要跑两次网络往返，期间同一 keyword 上很可能还有别的事在发生）；
 ② **不碰 `ord`** —— 整包 save 会按数组下标重写顺序，而解析地址跟「列表怎么排」毫无关系。
 
-**`setFavorite` 用「前面各 +1、自己置 0」**而不是「取最小值 - 1」：
-递减方案会让 ord 变负数且不连续（来回收藏几十次到 -50），
-而且 `save()` 按下标从 0 重写，那些负数**活不过一次重新搜索**。
+**置顶会留下排序空号**。`setFavorite` 将同一搜索键下已有关系的 `ord` 整体加一，再把目标放到 0。重新搜索会按传入顺序重写。读列表按 `ord` 排序，定位用 BV。
 
 ### `utils/playlist.ts` —— 歌单集合服务
 
@@ -586,8 +549,7 @@ lx 的 `my_list_music_info` 仍然**按歌单各存一份**（实测 684 行 / 6
 **平台列表是懒加载的（`item_count` 是远端口径）**：导入 / 拖入只拉**第 1 页**（收藏夹 40 条、合集系列 30 条），
 `loaded_page` 记已拉了几页，界面末尾一行「还有 N 条未加载 · 点击加载」，滚到底自动触发。
 播放时按**整分钟**补页（`playback.prefetchNextListPage`）：随机播放不知道下一条是谁，用播放时间当节拍才覆盖得到。
-两页之间间隔 1.5 秒，**从上一页返回之后开始算**，不含请求耗时。同步是「头部合并」：新的插在置顶（收藏）区之后，
-只增不减 —— 远端删掉的条目等播到它、发现它没了时才清（`removeLocalItemFromList`）。
+两页之间间隔 1.5 秒，从上一页返回之后开始算。同步只插入新条目，插入点在收藏区之后。远端删除的条目可能继续保留。`removeLocalItemFromList` 处理的是用户确认移除丢失的本地文件。
 
 **「还有没有下一页」只信接口的 `has_more`，不能用条数比**：远端 `item_count` 包含被跳过的合集 / 番剧 /
 充电专属条目（`page.skipped`，永远进不了库），拿 `item_count > 本地条数` 会得出「永远还差几条」，
@@ -612,9 +574,7 @@ videolist_items  500 行（list_id, ord, bvid, favorites, origin）
 **地址一律等第一次播放时由 `cache.updateVideoResult()` 补**：500 条 × dash 是几十 MB +
 500 次请求，必被风控。
 
-**`syncVideoList` 的播放位置重定位**（和音乐歌单同一个坑）：
-同步前记住「现在播的那条的 **bvid**」→ 同步后在新列表里找它的下标；
-找不到（被移出列表）就保留原下标并夹进范围。
+**同步与重复导入**共用 `mergeHeadInto`。它按 `ord` 排序后用 `source_index` 找到当前 BV，再查合并后的实际下标，只有当前 OV 来源匹配时才更新位置。没有新条目时保持原下标。收藏后 `ord` 可能有空号，不能充当数组下标。
 
 **删除时 `videos` 实体不直接删**：同一个视频可以同时在两个收藏夹里，删 A 列表不能把
 B 还在用的实体一起删掉 —— 实体由 `clearAll` 里的孤儿 GC 判断（`NOT IN (SELECT bvid
@@ -632,15 +592,16 @@ FROM videolist_items)`）。
 ### `utils/playback.ts` —— 播放状态（谁在播 + 播到哪）
 
 **它不是设置。**「上次播的是哪条线、哪个列表、第几条」在库里，
-「播到第几秒」在 `userData/last_position` 一个几字节的文件里，
+`userData/last_position` 保存绑定到条目与视频版本的秒数，
 `setting.json` 里一个字都不留（`player.resumeTime` / `player.activeVideoListId` 已删）。
 
 | 导出 | 作用 | 什么时候写 |
 | :--- | :--- | :--- |
-| `getPlaybackSource()` | `playback_state` + 秒数文件 → `{ kind, id, index, seconds }` | 启动时读一次 |
-| `setPlaybackSource(kind, id)` | 只回答「谁」，下标归零（同源重复调用保留原值） | 切源 |
-| `saveProgress({ kind, id, index })` | 一行 UPSERT：`playback_state` 的 kind / id / index | **切歌**（一首歌全程只写一次） |
-| `saveLastPosition(seconds)` | 写 `userData/last_position`（**无后缀**，内容就是一行数字） | **每秒** |
+| `getPlaybackSource()` | 校验单行记录、实际列表成员和版本。有效位置还返回 `itemId` 与 `bvid` | 启动、同步或重定位时读取 |
+| `setPlaybackSource(kind, id)` | 切换来源时下标归零，同源重复调用保留原值 | 切源 |
+| `saveProgress({ kind, id, index, itemId, bvid })` | 核实成员并更新全局唯一的来源、下标和写入批次 | 换条或队列重定位 |
+| `relocatePlaybackIndex(kind, id, index)` | 来源匹配时改写当前下标 | 主进程同步或重复导入 |
+| `saveLastPosition(position)` | 只接受当前条目和版本的秒数，原子替换 JSON 文件 | **每秒** |
 | `remapPlaybackSource(kind, oldId, newId)` | 转本地（换 id）/ 删列表（清空）时跟过去 | 极少 |
 
 **为什么秒数不进库**：它是一条**全局的当前播放位置** —— 换列表、换来源，下一次播放
@@ -786,6 +747,10 @@ relocateLocalVideo(bvid, newPath) → 只改 durl_url，**bvid 不变**
   缓存那套清理/统计全按 `.json` 过滤，**既看不见也清不掉**。
 - **配置损坏时先备份再从空对象重建**（`.bak`），避免用户数据无声消失。
 
+### `wallpaperMode.ts` —— 壁纸切换和恢复
+
+每个主窗口拥有一个 `WallpaperMode`。它合并切换请求，记录原始父窗口和目标层，管理守护定时器，协调脱离、还原与托盘重试。退出时 `dispose` 清理定时器并中止待显示的操作。主进程回归入口为 `scripts/test-wallpaper.mjs`。
+
 ### `winWallpaper.ts` —— Win32 壁纸层
 
 **职责**：用 koffi 直接调 Win32，把主窗口挂到桌面壁纸层（WorkerW）/ 摘下来 /
@@ -804,8 +769,7 @@ relocateLocalVideo(bvid, newPath) → 只改 durl_url，**bvid 不变**
   > 而且从日志上完全看不出原因。
 - **完全不碰 `WS_EX_LAYERED`**：那个「已挂到桌面层、又被打成 layered 但属性还没生效」
   的中间态正是因为动了这个标志才存在的。
-- **失败不抛异常**，返回结构化结果，由调用方决定怎么回滚 ——
-  调用方必须能在「原生层可能已经挂上」的情况下**无条件 detach**。
+- 执行过 `SetParent` 的失败会携带挂载记录。恢复时核对原始桌面句柄，找不到 WorkerW 不代表已经恢复。
 - **`require` 而非顶层 import** koffi：加载失败时顶层 import 会让整个主进程起不来。
 - **`describeWindow` 只读诊断**：曾经出现「挂上了、声音正常、但画面看不见」
   且只在虚拟机复现；这行日志把可见性、矩形、子窗口/分层标志、DWM 合成状态
@@ -1266,11 +1230,11 @@ channel → `{params, result}` 的契约集中在这里，
 | 块 | 内容 |
 | :--- | :--- |
 | **分派** | `resolve()` 是唯一的岔路口：`isVideoItem()` → `resolveVideoItem()`（bvid 已在手里，**不搜索**）；否则 → `resolveSongItem()`（搜索 → 挑候选 → 解析） |
-| **对外** | `playAt(index)` / `playCandidate(bvid, opts)` / `reload()` / `recover()` / `next()` / `prev()` / `stop()` / `fallbackToDurl()` / `retargetDash(url)` |
+| **对外** | `playAt(index)` / `playCandidate(bvid, opts)` / `resume()` / `reload()` / `recover()` / `next()` / `prev()` / `stop()` / `fallbackToDurl()` / `retargetDash(url)` |
 | **竞态** | **一条** `token`：切走就 `++`，回调回来对不上就丢弃（以前是 `_songToken` / `_videoToken` 两条，该谁失效靠人记） |
 | **挂载** | dash → `DashSession`（MSE 双轨）；durl → `video.src`；dash 连续失败两次 → 本会话放弃 dash |
 | **降级** | `fallbackToDurl()` 的决策（失败计数、是否放弃 dash、记进度）全在引擎里，界面只清显示状态 |
-| **宿主** | `PlaybackHost` 回调：`queue` / `index` / `videoEl` / `onSwitch` / `onStream` / `onEmpty` / `onError` / `onLocalMissing` / `withNet` / `stepIndex` / `isPaused` / `qualityOverride` / `rememberSeek` |
+| **宿主** | `PlaybackHost` 提供队列、媒体元素和播放状态。引擎通过 `onSwitch`、`onStream`、`onEmpty`、`onError`、`onFallback`、`onStartFailed` 等回调报告结果 |
 
 **关键设计**：这个文件**不 import Vue、不 import Pinia、不读任何组件字段**。
 需要外界的信息全走 `PlaybackHost` 回调 —— 所以换个宿主（比如以后的托盘小窗）也能直接复用。
@@ -1297,25 +1261,34 @@ isVideoItem(item)   // 'title' in item
 
 ### `stores/` 目录 —— ★ 按业务域拆开的独立 store
 
-一个 `defineStore` 只管一个域；跨域访问写 `this.queueStore.playAt()`，
+一个 `defineStore` 只管一个业务域。跨域调用如 `this.playbackStore.playAt(index)`，
 那个指针是 getters 里的一个条目（`queueStore: () => useQueueStore()`），
 惰性求值 —— 所以模块之间可以互相 import 而不成环。
 
-| 文件 | 职责 | 规模 |
+| 文件 | 职责 | 操作数 |
 | :--- | :--- | :--- |
-| **`playback.ts`** | 引擎装配、dash / durl 挂载、`<video>` 全部事件、缓冲圈、卡顿恢复链（本地文件另走 `recoverLocalStall`：重载一次，不暂停、不提网络）、清晰度切换、下一首预热 | 67 个 action |
-| **`queue.ts`** | 列表数据（`songs` / `videoList`）、当前下标、播放模式、歌单与视频列表装载、候选视频刷新、收藏 | 14 |
-| **`ui.ts`** | 弹窗开关、列表面板（浏览 / 候选）、错误文案、网络忙计数、清晰度冷却 | 18 |
-| **`window.ts`** | 最大化 / 全屏 / 壁纸模式 / 锁定 / 标题栏拖拽 / 快捷键 / **长按快进**（100ms 累加落点、只预览不 seek、松手提交）/ 托盘菜单守卫 | 13 |
+| **`playback.ts`** | 引擎、媒体事件、换版本与清晰度、暂停通知 | — |
+| [playback/abLoop.ts](src/stores/playback/abLoop.ts) | 区间端点、循环和 B 点定时停止 | — |
+| [playback/buffer.ts](src/stores/playback/buffer.ts) | 缓冲显示、卡顿检测和恢复 | — |
+| [playback/warm.ts](src/stores/playback/warm.ts) | 相邻条目的地址与媒体预热 | — |
+| **`queue.ts`** | 在播队列、候选、按条目标识重定位、刷新和收藏 | 15 |
+| **`ui.ts`** | 管理页浏览位置、队列与版本面板、错误提示、前台请求计数和清晰度冷却 | 14 |
+| **`window.ts`** | 最大化、全屏、壁纸、锁定、窗口拖动、快捷键、长按快进和托盘菜单守卫 | 16 |
 | **`system.ts`** | SMTC、任务栏进度、托盘状态同步、播放位置落盘、定时同步 | 14 |
-| **`session.ts`** | 登录态、用户信息、扫码登录、退出确认 | 5 |
+| **`session.ts`** | 登录状态、用户信息、扫码登录和退出确认。登录成功只重取当前在线资源，跳过本地文件 | 5 |
 | **`sleep.ts`** | 定时暂停 / 定时关闭（含每秒推的状态快照） | 4 |
-| **`drop.ts`** | 拖入导入：分类 → 四路分派（歌单 / 单曲 /某站列表 / 单条视频）→ 本地文件探针。**分栏落点**也在这里：`dropTargets` 算出左右两个目标（只在「当前在播的是本地列表/本地歌单且不是默认那个」时非空），`dropHalf` 记鼠标在哪半（`dragover` 里按 `clientX` 算，遮罩是 `pointer-events: none`，不能靠 hover）。四个 `document` 级处理器都要先放行**界面内的排序拖动**（`isInternalDrag`），且 `dragover` 不能写 `dropEffect`（会让排序的松手不派发 `drop`，见 `utils/dnd.ts`） | 12 |
-| **`bootstrap.ts`** | **不是 store**：`boot.attachVideo()` / `bootstrap()` / `teardown()` / `init()`，只做编排、不留状态 | 9 |
+| **`drop.ts`** | 处理链接、本地文件和分栏落点。同类整张列表并入当前列表时，只重载队列，保留在播项和进度。拖入默认列表时不刷新其他列表 | 13 |
+| **`bootstrap.ts`** | `boot.attachVideo()`、`bootstrap()`、`teardown()` 和 `init()` 负责组装生命周期及监听器 | — |
 | `constants.ts` | 缓冲 / 预热 / 卡顿 / 冷却的常量（playback 与 ui 共用） | — |
 | `setting.ts` | 配置的响应式副本（主进程那份是权威） | — |
-| `playlists.ts` | 歌单集合 + 同步编排 + 收藏 | — |
+| `playlists.ts` | 歌单集合、同步和持久化。新建歌单保留原 `currentId` | — |
 | `videoLists.ts` |某站视频列表副本（列表 / 条目 / 同步 / 收藏） | — |
+
+操作数按各 store 的 `Actions` 接口统计。`dropTargets` 计算左右目标，`dropHalf` 记录鼠标所在一侧。内部排序拖动由 `utils/dnd.ts` 识别，避免被窗口导入处理器接管。
+
+**队列与定时同步**。`system.reportSyncResults` 按增删数与 `songId` 顺序检查在播歌单。`bootstrap.watchSyncTimer` 监听歌单和视频列表各自的最小间隔。普通音量调整不会重置计时器。
+
+**暂停通知**。[playbackIssue.ts](src/utils/playbackIssue.ts) 把取址错误分类，[playbackPause.ts](electron/common/playbackPause.ts) 定义原因和操作提示。`pauseWithReason` 更新窗口、托盘和媒体控件。[pauseNotice.ts](electron/main/pauseNotice.ts) 在壁纸模式或窗口隐藏、最小化时发送静音系统通知，点击恢复窗口。
 
 **为什么 `playAt` / `next` / `prev` 在 `playback` 而不是 `queue`**：它们要跟引擎令牌、
 降级链、续播点打交道，搬进 queue 就变成 queue → playback → queue 的双向流程调用。
@@ -1338,14 +1311,20 @@ queue 只回答「列表里有什么」。依赖方向因此是 `playback → qu
 | `AppTitlebar.vue` | 标题栏：左上歌单入口、中间拖拽区、右侧定时 / 壁纸 / 头像 / 设置 / 窗口按钮。**直接读 store、直接调 action**（没有 props、没有 emit）；壁纸模式与锁定态用 class 隐藏（`v-if` 会卸载、丢内部状态） |
 | `BufferOverlay.vue` | 缓冲圈：`percent` + SVG 圆环周长/偏移 + 「已缓冲 x 秒」副标题，全部来自 store 的 getter |
 | `CornerButtons.vue` | 右下角全屏 + 左下角锁定（两个直接调用）；锁定时只留这两个按钮，图标字体里没有锁所以用内联 SVG |
-| `VideoControls.vue` | 播放控制栏；`mode` 只影响文案（上一个视频 / 下一首）与「歌曲列表」按钮是否渲染；两个列表按钮的图标与名字**固定**，不随模式变；壁纸 / 锁定时整条 `wm-hidden` 也在这里判。进度条为自绘：`bufferedBars` 画「已加载」暗色层（本地文件固定画满，因为按需读盘留下的空洞不代表需要等待） |
-| `SettingsDialog.vue` | 设置弹窗（**左栏目录 + 右栏一页到底**） |
+| `VideoControls.vue` | MV 的「音乐列表」打开歌单队列，「视频列表」打开同曲版本。OV 的「视频列表」打开视频队列。暂停通知收起后可点「查看暂停原因」。壁纸或锁定时隐藏控制栏。 |
+| [PlaybackPauseDialog.vue](src/components/PlaybackPauseDialog.vue) | 居中显示自动暂停原因、当前条目、暂停时间及可用操作。点遮罩收起，不自动恢复。 |
+| `SettingsDialog.vue` | 设置弹窗（左栏目录和右栏滚动），播放、通用、数据与缓存 |
+| [settings/AppearanceSettings.vue](src/components/settings/AppearanceSettings.vue) | 主题色、透明度、字号和窗口比例 |
+| [settings/SearchSettings.vue](src/components/settings/SearchSettings.vue) | 搜索阈值、关键词加权与过滤 |
+| [settings/useSettingFields.ts](src/components/settings/useSettingFields.ts) | 各分区共用的设置读取和更新 |
+| [controls/NowPlaying.vue](src/components/controls/NowPlaying.vue) | 封面、标题、画质和音质选择 |
+| [controls/PlaybackProgress.vue](src/components/controls/PlaybackProgress.vue) | 进度条、缓冲区、拖动与 A/B 把手 |
 | `SleepTimerPanel.vue` | 定时暂停弹窗（时长草稿 + 三个复选框，**只有确认才写回 store**） |
 | `ManagerDialog.vue` | **两个管理器共用的弹窗**（960 宽 / 内容区 62vh）：标题栏、左列表（含「默认」「本地」「平台」标签、正在播放圆点、同步中转圈）、右侧三态（表单 / 详情 / 空态）、搜索、**条目行**、空态、底部「新建 / 全部同步 / 换个管理器」。**左栏与条目都支持拖动排序**（原生 HTML5 drag，不引第三方库）：左栏无条件可拖；条目要三项同时满足 —— `rowsReorderable`（父组件按「是不是本地的列表/歌单」传，平台的条目是远端投影，排了下次同步就没）、不在搜索状态（`filtered` 只是子集，下标对不上）、非收藏行（`locked` 既不能拖也不能当落点）。**落点画在两条之间的缝上**：悬停某行上半 = 插它前面、下半 = 插它后面，一个插入点让上面那条的下部分 + 下面那条的上部分一起亮，拖到末尾只有最后一条的下半亮。行级 drop 只覆盖「正好落在行上」，所以两个滚动容器（`.mgr-side-list` / `.mgr-items`）也挂上 dragover/drop，落在行下方的空白或「还有 N 条未加载」上算放到末尾。拖完只 `emit('reorder-lists' / 'reorder-rows', { from, to })`，`to` 是「先移出再插入」的下标（换算见 `resolveDropIndex`），存哪、怎么存由调用方决定。它不知道歌和视频的区别 —— 只认 `src/types/manager.ts` 里归一化过的数据；表单、详情头按钮、行尾按钮通过 `#form` / `#actions` / `#row-actions` 三个 slot 交给调用方。**样式不 scoped**，类名统一 `mgr-` 前缀，这样父组件写 `<div class="mgr-field">` 就能直接复用字段样式 |
 | `PlaylistManager.vue` | 歌单管理：只提供数据（`shellLists` / `shellDetail` / `shellRows`）与表单 —— 表单内容**原样**交给主进程、不做字段转换（见下）；**按歌单类型分流**（平台歌单只给同步方式 + 「转成本地歌单」，本地歌单给改名 + 链接导入器）；详情头按钮 `同步 · 编辑 · 从这里播放 · 删除`；**本地歌单的曲目行尾有「×」可删单条**（平台歌单不渲染，删除会走 `store.removeSongAt`，按**下标**删，正在播则重载队列）。UI 全部由 `ManagerDialog` 渲染，**没有自己的样式块** |
 | `VideoListManager.vue` | **视频管理**：只提供数据与表单/按钮。**「新建列表」一张表单收口四种来源**（空列表 / 粘贴链接 / 收藏夹 / 订阅合集，后两者是**封面网格**选片、选中高亮）；**同步方式三选一**（手动 / 启动时 / 定时 + 间隔），本地列表没有这一栏；详情头按钮 `同步（仅平台）· 编辑 · 添加视频（仅本地）· 从这里播放 · 删除`；**「添加视频」走 `VideoImportDialog` 先预览再落库**（单条是视频详情，合集/收藏夹是列表详情 + 每条视频）；行尾走 `#row-actions`：收藏（置顶）/ 定位 / 移除；**本地文件丢失的条目置灰 + 「文件丢失」标 + 「定位」重选路径**。样式只留视频独有的三块（行尾按钮、收藏夹/订阅封面网格、`<code>`） |
 | `VideoImportDialog.vue` | 「添加视频」确认框（贴链接 → 预览 → 确认落库）。预览只读，取消不留痕迹；确认后写的是**本地列表**（单条置顶、一批追加末尾），不涉及歌曲搜索 |
-| `SongVideoListDialog.vue` | 列表面板，两种形态按 `listType` 切换：`songList` 歌单（MV）/ `videoList` 视频列表（MV = 这首歌的备选，OV = 当前合集）；点一行 / 刷新 / 爱心 / 加号都直接调 store |
+| `SongVideoListDialog.vue` | `listType` 为 `queue` 时展示在播队列，为 `versions` 时展示当前歌曲的候选视频。点播、刷新、收藏和添加由对应的 store 处理。 |
 | `DropOverlay.vue` | 拖入遮罩。平时是整窗虚线框 + 「松手即可导入并播放」；**分栏时**变成「中间一条竖线 + 左右两组文字」（左 = 默认列表、右 = 当前列表），鼠标在哪半那半亮、另一半压暗 —— 判定与高亮状态都在 store 里（`dropTargets` / `dropHalf`），因为遮罩本身 `pointer-events: none`，没法用 hover |
 | `AddVideoDialog.vue` | 「添加视频」弹窗（粘贴链接 → 解析 → 收藏） |
 | `AboutDialog.vue` | 关于弹窗：标题 / 描述 / 仓库链接 / **版本号 + 「检查更新」**（不显示指纹）/ 致谢 |
@@ -1355,7 +1334,7 @@ queue 只回答「列表里有什么」。依赖方向因此是 `playback → qu
 
 - **`el-dialog` + `v-model`**，和歌单管理 / 设置同一套形态（不是锚点面板）。
 - **时长与三个复选框是本地 `draft`**，编辑只改草稿，点「确认 / 更新定时」才
-  `player.applySleepTimer({hours, minutes, options})`。这是被逼出来的：原来编辑时立刻
+  `sleep.applySleepTimer({hours, minutes, options})`。这是被逼出来的：原来编辑时立刻
   向定时器上报 → 定时器 `emit()` → 那时还没启动、`active` 为 false →
   订阅回调里的「没在倒计时就关面板」直接生效，**点一下加号弹窗就自己关了**。
   （定时器上那个「实时同步选项」的方法**零调用，已删** —— 见第 12 节的说明。）
@@ -1509,7 +1488,7 @@ const addPlaylist = async (input: {
 | 文件 | 职责 |
 | :--- | :--- |
 | `dashPlayer.ts` | ★ MSE（dash）分片调度 |
-| `sleepTimer.ts` | ★ 定时暂停 / 定时关闭：倒计时 + 冻结 + 「播到 0-3 秒」判定 |
+| `sleepTimer.ts` | 定时暂停和关闭、冻结倒计时、片尾和 A/B 区间结束判定 |
 | `uiTheme.ts` | 主题令牌（CSS 变量）：颜色 / 毛玻璃 / **闲置透明度** / **界面字号 `--fs`** / 深浅判定 |
 | `image.ts` | 图片地址规整 |
 | `plain.ts` | 深度解包（去响应式，写盘前） |
@@ -1567,16 +1546,10 @@ const addPlaylist = async (input: {
 
 **职责**：托盘菜单窗口的页面逻辑（独立构建入口）。
 
-**两个高危历史 bug**（注释里写得像已修复，值得留意）：
+列表只在启动时创建一次。每次推送状态时，`renderList` 同步更新文案和动作，例如「登录」对应 `login`，「退出登录」对应 `logout`。
 
-1. **登录项 action 原来写死 `'login'`** 而文案随状态变「退出登录」→
-   点「退出登录」反而打开登录窗口。
-2. **列表项用 `mouseup` 而非 `click`**（壁纸模式鼠标转发抢走 mousedown，
-   down/up 不同元素不合成 click），但**必须自己校验按下与抬起是同一项** ——
-   否则从「歌单管理 / 视频管理」滑到「退出程序」松手会**直接把应用退掉**。
-
-另：列表**只在启动时建一次 DOM**，之后只改文案
-（300ms 推一次状态时重建 DOM 会让 mouseup 落不到同一元素 = 点不动）。
+- `onActivate` 让菜单项和控制按钮共用按下记录。左键在同一元素上按下并松开才执行，避免反向拖动误触「退出程序」。
+- `apply` 在拖动期间继续刷新进度，保留指针选中的音量。`finishVolume` 处理松手、取消和丢失指针捕获，结束后恢复音量同步。
 
 **管理项文案是动态的**：`showPlaylist` 那一项的 `label` 读 `TrayMenuState.mode`，
 `mv` 显示「歌单管理」、`ov` 显示「视频管理」（默认 `ov`）。点下去发的是同一个
@@ -1594,6 +1567,10 @@ IPC 出口（只做一层透传，把 `window.electronAPI` 收成有类型的模
 | 文件 | 职责 |
 | :--- | :--- |
 | `electron.vite.config.ts` | 三个构建目标（main / preload / renderer）；renderer 两个入口（`index.html` + `tray-menu.html`） |
+| [electron/common/requestTimeout.ts](electron/common/requestTimeout.ts) | HTTP 及前台 IPC 等待上限与取消 |
+| [src/utils/wallpaperAudio.ts](src/utils/wallpaperAudio.ts) | 在原媒体元素上停用和恢复视频轨 |
+| [scripts/benchmark-wallpaper.cjs](scripts/benchmark-wallpaper.cjs) | 离屏测量画面开关和恢复延迟 |
+| [scripts/test-playback.mjs](scripts/test-playback.mjs) | `npm run test:playback` 运行隔离回归，使用 Vue 服务端渲染、Pinia、模拟媒体和内存 SQLite |
 | `scripts/protect.mjs` | 打包保护流水线：字节码 + 混淆 + 资源加密 |
 | `scripts/fingerprint.mjs` | 算 `app.asar` 的 sha256 → `release/fingerprint.json`（检查更新的比对基准） |
 | `.github/workflows/release.yml` | push 到 `main` 自动打包并**覆盖** `latest` 发布（sha256 写进发布说明） |
@@ -1709,7 +1686,7 @@ SOURCES[source].getListDetail(input, page)
 
 ## 2. 搜索：从歌名到候选视频列表
 
-**入口**：`player/engine.ts` 的 `playAt(index)` → `resolveSongItem()` →
+**入口**：`src/utils/playbackEngine.ts` 的 `playAt(index)` → `resolveSongItem()` →
 `getSongParts(index)` 取**歌名 + 歌手两个字段** → `electronApi.searchSong(song, singer)`
 → `ipc/biliApiHandlers.ts` 的 `api:searchSong`。
 （视频条目走 `resolveVideoItem()`，**不经过搜索**，见第 15 节。）
@@ -1767,7 +1744,7 @@ SOURCES[source].getListDetail(input, page)
 >  - 用户看到条数莫名变少（日志「剔除 N 条」），却没有任何操作导致它。
 >
 > ⚠️ **副作用（用户已知并接受）**：改了过滤设置后，**已经搜过的歌仍是旧结果**，
-> 要看到新规则的效果必须点视频列表的**刷新**按钮（`skipCache`）。
+> 更新搜索规则后，在「切换版本」面板点刷新重新搜索（`skipCache`）。
 
 > **为什么歌名和歌手要分开传，而不是一个 `歌名-歌手` 拼串**：
 > 拼串再拆是**有歧义**的 —— 歌名本身可能含 `-`
@@ -2136,61 +2113,38 @@ if (finalList.length === 0) {
 > **标题不含歌名**的条目一起放回列表里 —— 用户看到列表里混着一堆不相关的视频。
 > 歌名是「是不是同一首歌」的唯一硬判据，它没有「回退」这个选项。
 
-**⑦ 缓存路径也要过一遍，但只读不写**
+**⑦ 搜索缓存命中时原样返回**
 
-缓存里存的**本来就是过滤好的列表**，所以正常路径下这次过滤什么都不会改 ——
-它只解决**一个**场景：**用户改了过滤设置**（缓存不会因为设置变了就失效）。
-
-**但绝不回写缓存**：`save` 是 DELETE + INSERT，把过滤后的列表写回去
-= 把「按当前规则不该显示」的行从库里**永久删除**。
-
-> 实测（`cache.save` 真跑）：
->
-> ```
-> 初始:               D1, D2
-> 回写过滤后的列表后:  D1          ← D2 从库里消失了
-> ```
->
-> 后果：用户把容差从 30 调回 90（或删掉一个过滤词）想找回那些结果时，
-> **它们已经不在库里了**，必须重新联网搜索才回得来。
-
-缓存路径**一律放宽时长上限**：缓存里存的是已经取回来的结果，
-而它当初是用哪一档容差、有没有走降级轮取的 —— 这里无从得知（那份信息没落库）。
-用严格上限重过滤可能把合法结果**藏起来**（用户看到「我什么都没改，列表怎么少了」），
-所以**宁可多留，不可误藏**。歌名 / 屏蔽词那两条照常严格。
+`api:searchSong` 读到非空缓存且没有指定 `skipCache` 时，直接按已有顺序返回候选。修改过滤规则后，需在「切换版本」里点刷新，重新搜索、排序并合并收藏。播放队列的刷新执行列表同步。
 
 ## 4. 播放地址解析（dash / durl 两条路）
 
-**入口**：`playCandidate(bvid, opts)` → `electronApi.resolveVideoUrl(bvid, keyword, …)`
-→ `ipc/biliApiHandlers.ts` 的 `api:resolveVideo`。
-（`keyword` 只有音乐传，视频条目传空串 —— 见 `player/engine.ts` 的 `resolveVideoItem`。）
+[播放引擎](src/utils/playbackEngine.ts) 的 `resolveSongItem`、`resolveVideoItem` 和 `playCandidate` 都通过 `electronApi.resolveVideoUrl` 请求 `api:resolveVideo`。MV 传歌曲搜索键，OV 传空字符串，本地标识另走文件分支。
 
 ```
 ① ensureLoginState()                     ← 可能返回 null（未知）
 ② wantQn / wantAudioId = 本次手动选的 ?? 设置里的默认
-③ 读缓存元数据（videos_meta 视图，不含地址列）
-   + getVideoAddress(keyword, bvid)      ← 单独读一行（不到 0.1ms）
+③ 缓存启用时，MV 要求当前 BV 在候选中，OV 可直接按 BV 查询 getVideoAddress(bvid)
 ④ 可用性判定（四个条件）
    loginChanged / urlUsable / needDashUpgrade / needDurl
-     全过 → 直接用缓存（除 setSelectedBvid 外不写任何东西）
+     全过且未强制刷新 → 复用有效地址，不写歌曲选择
      否则 → 联网重新解析
 ⑤ biliApi.resolveVideoUrl(bvid, {noDash, qn, audioId})
      view 拿 cid
        ↓
      优先 dash（fnval:16）→ extractDashStreams
-       ↓ 失败（非 AUTH_FAILED 不致命）
+       ↓ 普通线路失败时回退，权限、限流或明确失效时停止
      durl 兜底（fnval:1 + platform:html5）→ firstDurl
-⑥ 写库
-   resolvedFresh → updateVideoResult(...)   ← 按主键 UPDATE 一行
-   无条件        → setSelectedBvid(...)     ← 只要切到这个视频就写
+⑥ 缓存开启且重新解析时，updateVideoResult 更新地址。OV 不写歌曲候选关系
 ⑦ readVideoQuality / readQualityOptions → 角标与切换菜单
+⑧ MV 非临时新版本首帧加载后，onVideoLoaded 调用 api:rememberSongVideo
 ```
 
 **dash vs durl**：
 
-| | dash | durl |
-| :--- | :--- |
-| `fnval` | 1 |
+| 项目 | dash | durl |
+| :--- | :--- | :--- |
+| `fnval` | 16 | 1 |
 | 形态 | 音视频**分离**，要 MSE 合成 | 渐进式 mp4，音视频混流 |
 | 上限 | 1080P60 / 4K / 8K | **封顶 720P** |
 | 何时用 | 优先 | dash 失败时兜底 |
@@ -2214,19 +2168,18 @@ dash 的 `videoUrl` 与 `audioUrl` **都要检查**。
 switchQuality(新档位)
   → 记下 selectedQn / selectedAudioId
   → 启动 3 秒冷却（那两个角标期间点不动，防连点）
-  → playCandidate(bvid, { qn })（**不传 skipCache**）
+  → playCandidate(bvid) 读取当前档位覆盖值及待恢复的时间
         ↓
       api:resolveVideo 的判定链：
         地址有效 且 缓存里有目标档位 → extractDashStreams(缓存的 playurl, 新qn)
                                        ↑ **从同一份 playurl 里按新档位重新挑一条流，不联网**
         地址**已过期**               → resolvedFresh = true → 联网重新解析
-        缓存里没有那个档位            → needDashUpgrade → 联网重新解析
-        登录态变了（解锁更高档）        → loginChanged → 联网重新解析
+        想要 DASH 但缓存缺少且之前未尝试 → needDashUpgrade → 重新解析
+        明确从未登录变为已登录 → loginChanged → 重新解析
 ```
 
 > ⚠️ 原来传的是 `skipCache: true`（「我改了清晰度，快重新取」）—— 那是**多余**的：
-> 某站一条 dash 流里**本来就带全部候选档位**，我们库里存的 `playurl_result` 是
-> **整个 playurl 响应**，所以换档位只需从同一份响应里重新挑一条流。
+> 主进程从 `videos.dash_video` 和 `dash_audio` 的轨道数组重建档位信息。命中缓存时可以重新挑选轨道。
 > `skipCache` 会把「地址明明还没过期」这条快路径也一起废掉，白打一次请求 ——
 > 而每一次多余的请求都在推高被 412 的概率。
 
@@ -2270,19 +2223,13 @@ fetch + getReader + append
 
 ## 6. 切歌预热（为什么切歌几乎无感）
 
-**位置**：`stores/playback.ts` 的 `warmApi` / `maybeWarm` + `_warm` 系列状态。
+**位置**：`stores/playback/warm.ts` 的 `warmApi` / `maybeWarm` + `_warm` 系列状态。
 
-**能「几乎无感」是四层叠加**：
+缓存开启后，播放超过 2 秒尝试准备下一条，超过 6 秒尝试上一条。前台请求忙时让路。MV 先取候选，OV 直接按 BV 取址，跳过本地文件。空地址记失败并输出原因。预热成功、前台取址和首帧加载分别记录，预热不改写已选版本。
 
-1. **本地信息先切**（引擎在发请求前调 `onSwitch()`，store 先切 `currentIndex` / `currentKey`）
-2. **接口结果已在槽位**（预热提前把搜索 + 播放地址问好）
-3. **隐藏静音 `<video>` 已把开头 2.5 秒拉进 HTTP 缓存**
-4. **主进程解析缓存**（地址还没过期就直接用）
+只有 MV 在缓冲足够或接近片尾时调用 `warmMedia`，用隐藏的静音媒体元素加载开头，约 2 秒后停止。OV 不预取媒体分片。
 
-**心跳**：1 秒一次，`currentTime > 2` 备下一首、`> 6` 备上一首。
-
-**九件套状态**：`_warm`（槽位）/ `_warmed`（拉过 2 秒没）/ `_warming`（并发去重）/
-`_warmTries` / `_warmFailed` / `_warmRetryAt` / `_warmEl` / `_warmSession` / `_warmTimer`。
+`_warmTarget` 记录目标条目、清晰度、音质、登录状态和 DASH 开关，`_warmRequest` 区分过期请求。`_warm` 保存取址结果，`_warmed`、`_warming`、`_warmTries`、`_warmFailed`、`_warmRetryAt` 记录进度，`_warmEl`、`_warmSession`、`_warmTimer` 管理隐藏媒体。
 
 **`_warmTries` 为什么必须有**：心跳每秒调 `warmApi`，而搜不到视频时
 `_warm[dir]` 是空的、拦不住它 —— 「**每秒发一次真网络请求，永不停止**」，
@@ -2291,18 +2238,15 @@ fetch + getReader + append
 3 次后 `_warmFailed` 彻底停掉，**只在未登录时才弹通知**
 （已登录还搜不到多半是 某站真没有，提示「请登录」是误导）。
 
-**`warmApi` 的挑选规则必须与 `resolveSongItem` 逐字一致**（也必须问 `getSelectedBvid`），
-否则预热好的地址切歌时会被换掉。
+MV 预热与点播都优先使用 `getSelectedBvid` 的记录。临时替代由前台播放决定。
 
 ## 7. 收藏与「添加视频」
 
 **收藏**：`api:setFavorite` → `cache.setFavorite`。
 
-- **收藏**：**其余所有条目的 `ord` 各 +1、自己占住 0**（**同一事务** ——
-  中间态被读到会出现两个 `ord = 0`，排序结果不确定）
-- **取消收藏**：只把 `favorites` 置 0、**位置不动**
-- **返回完整列表**：顺序由主进程的 `ord` 决定，只有主进程知道权威结果；
-  返回 void 的话渲染层只能自己猜「现在排第几」，迟早和库里不一致
+- 收藏时，同一搜索键下的关系行先整体后移，目标行移到最前。
+- 取消收藏只把 `favorites` 置 0，位置不动。
+- 接口返回收藏 BV 集合。`onToggleFavorite` 据此更新爱心，将新收藏移到队首，再按在播 BV 重算高亮。
 
 > ⚠️ 「库里**没有**这一行」时（「添加视频」的场景）走的也是**同一套置顶动作**，
 > 不分叉 —— 详见第 13 节「收藏的 `ord` 语义」。
@@ -2320,58 +2264,23 @@ fetch + getReader + append
 紧接着 `setFavorite` 把它置顶。一个函数只做一件事 ——
 `upsertVideoMeta` 也用于「更新已存在行的信息」，那时完全不该动顺序。）
 
-**渲染层的 `favoriteBvids` 直接从 `videoList` 读 `favorites` 字段** ——
-主进程 `videos.favorites` 是权威，「两份数据一定会漂移」。
-`onToggleFavorite` 用**返回值**刷新标记（不是本地取反）。
+MV 的 `favoriteBvids` 从候选的 `favorites` 字段读取，数据库记录在 `song_videos`。OV 的收藏属于 `videolist_items`，写入后用 `refreshVideoQueue` 重读在播列表。
 
 ## 8. 续播
 
-**位置**：`App.vue` 的 `tryResume` / `restoreSongVideo`。
+[playback.ts](src/stores/playback.ts) 的 `tryResume` 从 `loadPlaybackSource` 读取唯一的在播来源和位置。`player.resumeOnStart` 只控制是否使用 `last_position` 的秒数。
 
-```
-tryResume()
-  读 playback_state: kind（ov / mv）+ id + index   ← 哪条线、哪个列表、第几条
-  + userData/last_position（秒数）
-  seekTo = resumeOnStart ? 文件的秒数 : 0   ← 开关只管「从第几秒」，不管「播哪首」
-  ↓
-restoreSongVideo(songName, resumeTime)
-  ① getSelectedBvid(songName)     ← 主进程 song_meta
-     **没有记录就直接 return false**（说明这首歌从没播过）
-  ② searchSong(songName)          ← 走缓存，秒回
-  ③ 记住的 bvid 不在结果里 → 补成列表第一项
-  ④ playCandidate(bvid)
-```
-
-**「上次播的是哪个视频」= `song_meta.selected_bvid`**，
-由 `api:resolveVideo` 在**每次真正切到某个视频时**落库（一行 upsert）。
-换 SQLite 之前之所以要攒到「切歌 / 退出」才写，是因为旧实现是 JSON 文件 ——
-每写一次都要把整份候选列表 stringify 再 rename；
-现在按主键更新一行就够了，语义反而更准
-（不必担心「切了视频但没切歌就退出」会丢）。
+1. MV 的 `restoreSongVideo` 和普通点播共用 `resolveSongItem`。先尝试记住的 BV，再按候选顺序选取。只有明确不可用才换候选，同一 BV 只试一次，总计最多 5 次。
+2. 切到临时版本从头开始，不把替代版本的进度用于原版。非临时新版本在首帧加载后由 `onVideoLoaded` 调用 `api:rememberSongVideo`。开启缓存时主进程调用 `setSelectedBvid`。
+3. OV 直接解析条目的 BV 或本地标识。找到有效来源后，取址失败会给出原因或按规则跳过，不重复走默认加载流程。
 
 ## 9. 桌面壁纸模式
 
-**位置**：`electron/main/index.ts` 的 `setWallpaperMode` + `winWallpaper.ts`。
+由 [主进程](electron/main/index.ts)、[窗口几何](electron/main/windowGeometry.ts)、[切换控制器](electron/main/wallpaperMode.ts) 和 [Win32 封装](electron/main/winWallpaper.ts) 配合完成。
 
-**进入**：
-
-```
-① isWallpaperAvailable() 校验      ← 失败会告诉渲染层原因
-② captureWallpaperRestore()        ← 记还原点（是否全屏 + 普通尺寸）
-③ setAspectRatio(0)                ← 比例约束会改写几何，壁纸要的是盖满
-   isMinimized() → restore()       ← 最小化的窗口挂上去画不出来
-④ 先置 wallpaperAttached = true    ← 宁可多摘一次，不能漏摘
-⑤ attachWallpaper()                ← SetParent + 回读验证（此时窗口还是小尺寸）
-     失败 → rollbackWallpaperAttach()（必含 detach）
-     成功 → ⑥
-⑥ fitWallpaperWindow()             ← 原生 SetWindowPos 撑满桌面层客户区
-⑦ setSkipTaskbar(true) + isFullScreen = true
-   窗口不可见（从托盘进来的）→ showInactive()
-⑧ startWallpaperFitGuard()         ← 每秒贴合、每 5 秒校验父窗口
-```
-
-**退出**：`hide()` → `detachWallpaper()` → `resetWallpaper()` →
-**确认成功才清 `wallpaperAttached`** → `await 80ms` → 还原几何 → `show()`。
+1. 进入时记录全屏、最大化和普通窗口尺寸。先挂载并校验，再贴合已确认的桌面层。首轮失败立即回滚。挂载前找不到层时只还原窗口。
+2. 每秒检查实际父窗口和尺寸，每五秒或显示器变化时枚举目标层。桌面层消失时隐藏窗口，尝试重新挂载。连续三次失败后尝试返回窗口。
+3. 退出时先隐藏，再脱离，等待 80 毫秒并复查父窗口，确认回到原始桌面后还原窗口。恢复失败最多尝试三次，保留原还原点和托盘重试入口。
 
 **★ 退出还原时必须先写回「最大化前尺寸」**：壁纸里用原生 `SetWindowPos` 撑满，
 Windows 会把那次尺寸记进窗口的**还原尺寸**（`rcNormalPosition`）。不写回去的话，
@@ -2410,44 +2319,24 @@ Windows 会把那次尺寸记进窗口的**还原尺寸**（`rcNormalPosition`�
 多出来的那块露宿主层底色 —— 就是「一圈白边、盖不住任务栏」。
 `fitWallpaperWindow` 用 `GetClientRect(父)` + `SetWindowPos` 走单一坐标系，幂等。
 
-**为什么串行 + 合并**：连点（标题栏按钮 + 托盘项）或与「开机即壁纸」的启动
-apply 相撞时，两次 apply 会交错 —— 先进壁纸那次在 attach 前后被退出那次抢跑，
-最后 `wallpaperEnabled = false` 但窗口真的挂在桌面层、任务栏按钮也没了，
-**状态与实际长期漂移**。
+多次点击托盘、系统通知以及第二个实例请求恢复时，共用同一次恢复操作。确认恢复后才聚焦、解锁或打开面板。普通窗口只读检查挂载状态，不请求创建壁纸层。
 
-**回到窗口模式的三条路**：标题栏按钮 / 左键点托盘图标 / 托盘菜单里的「窗口模式」。
-三者都走 `restoreWindow()`，它用**三条件取或**判断是否需要 detach ——
-不看标志，直接问系统，所以状态漂移也能救回来。
-
-**渲染层配合**：`.wm-hidden` 用 **class 不用 `v-if`**（「组件不卸载，
-内部状态不会丢」）；**进壁纸时关掉所有弹窗**
-（原来弹窗在壁纸模式下既点不动也关不掉）。
+渲染端 `boot.watchWallpaper` 收起列表、管理器和定时等面板，保留正在运行的定时和暂停原因。两个视频导入框随父面板关闭。待用户确认的操作保留到窗口恢复后再处理。
 
 ## 10. 系统托盘（含自绘菜单）
 
-**位置**：`electron/main/index.ts` 的托盘相关函数 + `src/trayMenu/main.ts`。
+| 文件 | 职责 |
+| --- | --- |
+| [tray.ts](electron/main/tray.ts) | `createTrayController` 合并播放器上报的字段，更新悬浮提示和暂停通知，分发菜单动作。 |
+| [trayMenu.ts](electron/main/trayMenu.ts) | `createTrayMenu` 复用独立窗口，按图标和工作区定位，管理高度、焦点与定时器。 |
+| [ipc/tray.ts](electron/main/ipc/tray.ts) | 注册托盘与任务栏 IPC，校验高度和进度。 |
+| [菜单页面](src/trayMenu/main.ts) | 绘制控制条、倒计时和操作项，处理拖动，内容高度变化时回报。 |
 
-**为什么自绘而不是原生菜单**：
-`attach()` 在 `forwardMouseInput: true` 时注册 `RIDEV_INPUTSINK`，
-把**全系统鼠标事件** `PostMessageA` 塞进壁纸窗口；原生弹出菜单只要收到
-「菜单外的一次按下」就关 —— 点托盘图标那一下就同时被塞进壁纸窗口，
-**菜单刚出来就被自己关掉**。而且这个转发是 Rust 侧全局装的、JS 关不掉。
+首次右键最多等 1 秒，后续最多等 120 毫秒。页面提前报告高度时立即显示，收起后的回报只更新缓存。
+失焦后每隔 400 毫秒检查光标，最多追加 5 次检查。重新聚焦会取消检查。
+托盘左键、暂停通知和重复启动都先收起菜单，再请求恢复主窗口。主窗口关闭时清理两个定时器并销毁菜单窗口。
 
-**两个补偿机制**（对抗时序问题）：
-
-1. **120ms 兜底显示**：页面那边「高度没变就不回报」，
-   所以显示不能绑在 `trayMenu:ready` 上 —— 只装一次的话第一次右键能弹，
-   第二次开始高度没变、页面不回报，**菜单再也不出现**。
-2. **400ms 失焦看光标位置**：壁纸模式鼠标转发下，用户按下鼠标时
-   库会往壁纸窗口塞合成 `WM_LBUTTONDOWN`，Chromium 随即 `SetCapture` 抢激活 →
-   菜单立刻 blur；直接 hide 会让按键还没抬起菜单就没了，
-   真实 mouseup 落不到菜单项上，表现为「点了没反应」。
-
-**`KEEP_MENU_OPEN`**：`seek`/`volume`/`toggleMute`/`playControl`/`prev`/`next`/`toggleMode`
-这些**不会被连续使用**的动作**不收起菜单**。
-判据是「这个动作会不会被连续使用」—— 进度条/音量拖动是连续的
-（踩过：鼠标一碰音量条菜单就没了），上/下一首/暂停/循环是连点场景；
-而歌单管理·视频管理/定时/壁纸/退出登录/退出程序是一次性跳转或命令，执行完就该收起。
+`KEEP_MENU_OPEN` 包括进度、音量、静音、播放暂停、上下一首和模式切换，方便连续操作。管理、定时、切换窗口或壁纸、登录和退出等一次性动作会收起菜单。
 
 ## 11. 配置（setting）的读写与广播
 
@@ -2497,12 +2386,12 @@ apply 相撞时，两次 apply 会交错 —— 先进壁纸那次在 attach 前
 | `ui.fontScale`（界面字号） | **百分比 -50 ~ +50**（步进 **10**，0 = 原样） | `src/utils/uiTheme.ts` → `--fs = 1 + 值/100`（无单位数字）；各组件写 `font-size: calc(13px * var(--fs))` | 只改**弹窗界面**（管理 / 列表 / 设置 / 关于）的字号，标题栏、控制栏、**托盘菜单都不跟着变**（托盘是主进程自己渲染的 `tray-menu.html`）。放大的只是字，行高与间距不动 |
 | `common.idleOpacity`（控制栏闲置透明度） | **百分比 0-100**（步进 **10**） | `src/utils/uiTheme.ts` → `--ui-idle-opacity`（**除 100**，`opacity` 收小数） | 只管**闲置态**；悬停时 CSS 写死 `opacity: 1`（`VideoControls.vue`）。与 `glassTransparency` 是两回事：那个管玻璃**底色**、悬停前后都一样 |
 | `common.autoLaunch`（开机自动启动） | 布尔，默认 `false` | 系统启动项（`app.setLoginItemSettings`） | **不落 CSS**；每次启动重写一遍（便携版挪位置后能自动纠正）；开发模式强制关 |
-| `player.autoDowngradeOnStall`（卡顿自动降低清晰度） | 布尔，默认 `false` | **不落 CSS**，只在 `App.vue` 的 `recoverFromStall` 里读 | **只管「降清晰度」那一步**；换备用源 / 降 durl 始终自动做。关着时提示「建议降到 XXX」而不是硬降 |
+| `player.autoDowngradeOnStall`（卡顿自动降低清晰度） | 布尔，默认 `false` | `src/stores/playback/buffer.ts` 的 `recoverFromStall` | 只控制是否逐档降清晰度。关闭后仍可换备用源和尝试混流 |
 
 ## 12. 定时暂停 / 定时关闭
 
 **位置**：`src/utils/sleepTimer.ts`（逻辑）+ `src/components/SleepTimerPanel.vue`（弹窗）
-+ `App.vue`（接线）。主进程只提供 `win:quit`。
++ `src/stores/sleep.ts`（定时操作）和 `src/stores/bootstrap.ts`（初始化）。
 
 **数据流**：
 
@@ -2511,7 +2400,7 @@ apply 相撞时，两次 apply 会交错 —— 先进壁纸那次在 attach 前
         ↓
 弹窗里编辑【本地草稿】：draftHours / draftMinutes / draftOptions
         ↓ 点「确认 / 更新定时」
-player.applySleepTimer({ hours, minutes, options })
+sleep.applySleepTimer({ hours, minutes, options })
         ↓
   ├─ settingStore.update(三个 settings 键)     ← 记住，下次打开直接显示
   └─ sleepTimer.start(h, m, options)          ← 启动倒计时
@@ -2520,32 +2409,17 @@ player.applySleepTimer({ hours, minutes, options })
         ↓ 命中执行条件
 handlers.fired()  → 关弹窗
 handlers.quit()   → electronApi.winQuit()    ← 勾了「关闭程序」
-  或 handlers.stop() → video.pause()           ← 没勾
+  或 handlers.stop(atB) → pauseWithReason(AB_END 或 TIMER)
 ```
 
 **为什么计时器在渲染层**：见 ARCHITECTURE 同名章节 —— 两个判定条件
 （`currentTime` / `paused`）只有渲染层拿得到。
 
-**★ 「等视频播完」必须给「视频停着不走」留出路**（踩过）：
-
-等待的实现是「每秒看一次 `currentTime` 是否落在 0-3 秒窗口」。
-而视频**暂停**时 `currentTime` 永远不动 —— 于是这个等待**永远不会结束**：
-面板一直显示「计时已结束，等待视频播放完毕…」，除了点「取消定时」没有任何出路，
-用户会以为定时器坏了。
-
-```
-勾了「等视频播放完毕」但没勾「暂停时暂停倒计时」
-到点那一刻视频正好是暂停的（手动暂停 / 元素被 pause() 停在中段）
-→ pending 永远等不到（currentTime 不动）
-```
-
-所以 `pending` 分支里加一条：**`!video || video.paused` 时直接执行**。
-判据用 `paused` 而不是「这一秒没动」—— 后者可能只是缓冲 / 卡顿，等一会儿会恢复；
-`paused` 才是明确的「不会再往下播了」。没有视频元素时同理（没有任何东西会「播完」）。
+**等待播完**。`videoEnded` 在切歌或单曲重播前调用 `onBoundary()`。`abTick` 到达 B 点时先调用 `onBoundary(true)`，执行定时动作后不再回跳。A/B 期间跳过开头 3 秒的判断，普通播放保留这个兜底条件。等待期间暂停或没有媒体元素会直接执行，已有的故障提示和恢复入口保留。
 
 **★ 面板是「草稿模式」，定时器那边没有 `setOptions()`**：
 
-编辑时只改本地 `draftXxx`，**点「确认 / 更新定时」才 `player.applySleepTimer(...)` 写一次**。
+编辑时只改本地 `draftXxx`，**点「确认 / 更新定时」才 `sleep.applySleepTimer(...)` 写一次**。
 定时器上曾经有个 `setOptions()`（实时同步选项）但**从未被调用**，已删 ——
 留着它的注释会让人以为选项是实时生效的。
 
@@ -2580,16 +2454,17 @@ handlers.quit()   → electronApi.winQuit()    ← 勾了「关闭程序」
 
 | 表 | 键 | 值 | 为什么 |
 | :--- | :--- | :--- | :--- |
-| `videos` / `song_meta` | `search_key` | `歌名-歌手` | 这两张表要拿键**去搜 某站** —— 用 `tx_1828354` 那种 id 搜不出任何东西 |
-| `songs` / `playlist_songs` | `id` / `song_id` | `平台_平台id` | 只用于「标识同一首歌」，让多歌单共用一行 |
+| `song_videos` / `song_meta` | `search_key` | 歌名和歌手组成的搜索键 | 候选、收藏和已选 BV 按键共享 |
+| `songs` / `playlist_songs` | `id` / `song_id` | 优先使用平台曲目 ID | 队列同步和重排时定位歌曲 |
+| `videos` | `bvid` | BV 或本地标识 | 多个入口共用视频元数据和地址 |
 
-它们**没有关系**，各用各的键。渲染层传的 `songName`（`getSongName`）就是前者。
+同名同歌手的不同曲目可能共用 MV 选择。`findSongDuration` 按搜索键取首个匹配项，见规则 B。
 
 **过期语义（重要）**：只有**播放地址那一批列**会过期
 （`durl_url` / `dash_video` / `dash_audio` / `dash_duration` / `playurl_at`），
-标题 / 封面 / 收藏 / 顺序 / 时长**永不过期**，所以清理**只把这些列置 NULL、绝不删行**。
+这些列由 `clearExpiredPlayurl` 置空。`prune` 还会回收无引用的视频实体。「清空地址」清除所有在线地址并保留候选、收藏和选择。
 
-**★ 读缓存时不过滤**：`videos` 里存的就是**搜索时已经过滤并排好序**的那份
+**读缓存时不过滤**。候选在 `song_videos` 中按搜索时过滤和排序的结果存储
 （`save` 收到的 `finalList`，`ord` = 数组下标）。`cacheManager.get` 内部
 `ORDER BY ord ASC` 取出来就是最终顺序，所以读路径**原样返回**，不再调 `rankVideos`。
 
@@ -2605,11 +2480,11 @@ handlers.quit()   → electronApi.winQuit()    ← 勾了「关闭程序」
 
 | 操作 | 行为 |
 | :--- | :--- |
-| 收藏**已有行** | `ord` 置 0，原来排在它前面的各 +1 |
+| 收藏已有行 | 同一搜索键的关系行整体后移，目标行 `ord` 置 0 |
 | 收藏**库里没有的**（「添加视频」）| 先在元数据那步插一行，随后同样**置顶**（其余 +1、自己 0）|
 | 取消收藏 | **只把 `favorites` 置 0，位置不动**（不跳回搜索结果中间）|
 
-> 这样 `ord` 恒为 **0..n-1 连续**。
+> 已有条目移到最前后可能留下空号，`ord` 不能直接用作队列下标。
 > ⚠️ 曾经用过「取当前最小值 − 1」：`ord` 会变负数且不连续
 > （来回收藏几十次就到 −50），而且 `save()` 按数组下标从 0 重写，
 > 那些负数**活不过一次重新搜索**。
@@ -2678,7 +2553,7 @@ electron-builder（asar）→ 打包 out/
 │  App.vue（装配图：模板 + 挂载，无业务逻辑、无样式）                      │
 │    ├── stores/      playback / queue / ui / window / system / session    │
 │    │                sleep / drop（一域一 store）+ bootstrap 编排         │
-│    ├── components/  直接读写 store（没有 props / emit，不另存业务状态）  │
+│    ├── components/  调用业务 store，共用弹窗通过 props 和事件协作       │
 │    ├── styles/      theme.css（令牌）+ global.css（骨架 / 弹窗覆盖）     │
 │    ├── types/       app（AppData）+ playItem（PlayItem 联合）            │
 │    └── utils/       playbackEngine / dashPlayer / uiTheme / title …      │
@@ -2688,7 +2563,7 @@ electron-builder（asar）→ 打包 out/
 │                        主进程（electron/main/）                         │
 │  index.ts（入口 + 窗口/壁纸/托盘状态机）                                 │
 │    ├── ipc/*            按领域拆分的 handler（依赖注入 IpcContext）      │
-│    ├── biliApi.ts       某站接口（WBI 签名 / dash 与 durl）              │
+│    ├── biliApi.ts       平台入口（请求与登录态见 bili/request.ts）              │
 │    ├── music/           多平台歌单解析（移植自 LX）                      │
 │    ├── utils/           db(SQLite) / cache / playlist / setting / store │
 │    ├── winWallpaper.ts  koffi 直调 Win32                                │
@@ -2730,7 +2605,7 @@ electron-builder（asar）→ 打包 out/
 ```
 push 到 main（改 md / screenshot 不触发）
    ↓ windows-latest
-npm ci → npm run typecheck → npm run dist（构建 + protect + 打包 + 指纹）
+npm ci → npm run typecheck → npm run test:playback → npm run test:wallpaper → npm run dist（构建 + protect + 打包 + 指纹）
    ↓
 gh release delete latest --cleanup-tag
    ↓ 两个 exe 作附件；fingerprint.json 压成一行写进发布说明正文
@@ -2747,7 +2622,7 @@ gh release create latest <两个 exe>
 
 **没有做的事**：没有代码签名，CI 产物同样会吃 SmartScreen 警告；也没有自动安装。
 
-## 15.某站视频列表（导入 → 播放 → 续播）
+## 15. 视频列表导入、播放与续播
 
 音乐歌单是「歌名 → 搜索 → 候选」，视频列表是「条目本来就是视频」。
 这条链路的关键是**播放层只写一遍**：队列统一成 `PlayItem`，引擎按
@@ -2759,7 +2634,7 @@ gh release create latest <两个 exe>
 用户粘贴链接
   → api.parseListInput(text)            // 认类型 + id（收藏夹 / 合集 / 系列）
   → api.addVideoList({ kind, sourceId, mid })
-  → biliApi.fetchBiliList(...)          // 分页 + 限速（380ms/页）、跳过 type=21/番剧、时长归一成秒
+  → biliApi.fetchBiliListPage(...)      // 导入先读第一页，后续按需加载
   → utils/videolist.addVideoList(...)   // 一个事务里写三张表：
         videolists 1 行
         videolist_items N 行
@@ -2777,10 +2652,10 @@ gh release create latest <两个 exe>
 
 ```
 列表里点第 N 条
-  → library.onVideoListPlay(id, N)
-       setActiveVideoList(id)                 // store + 库里 playback_state（kind='ov'）
-       videoListsStore.items(id)              // VideoListItem[]（本来就带 bvid）
-       this.songs = 它们；this.currentIndex = N
+  → queue.onVideoListPlay(id, N)
+       videoListsStore.items(id)              // 读完先检查请求是否过期，空列表也不切源
+       setActiveVideoList(id)                 // 设置 OV 在播来源
+       queue.songs = 条目，queue.currentIndex = N
   → playCurrent() → playAt(N) → engine.playItem()
        isVideoItem(item) === true → resolveVideoItem()
   → api.resolveVideoUrl(bvid, '', ...)       // keyword 传空 = 「按 bvid 直接取地址」
@@ -2801,27 +2676,20 @@ queue.mode = 播放源的投影（不是可写状态）
 openManager = 打开该页管理器          // 不碰工作区，不换播放源
 ```
 
-渲染层因此有**两份列表**：
+| 控制栏或管理页 | 数据 | 行为 |
+| --- | --- | --- |
+| 播放队列 | `queue.songs` 和 `currentIndex` | 按原始下标调用 `playAt` |
+| 切换版本 | `queue.videoList` 和 `currentVideoIndex` | 仅 MV 可用，调用 `switchVersion` |
+| 视频管理 | `browseVideoListId` 和管理器内的 `items` | 浏览不切换在播列表 |
 
-| 字段 | 是什么 | 谁改它 |
-| :--- | :--- | :--- |
-| `songs` | **播放队列**（切歌/预热/续播全按它算） | 点列表条目、切歌、同步 |
-| `browseSongs` | **列表面板在看的那份**（`ovSongs` 或当前歌单曲目） | `loadBrowseList()` |
-| `browseVideoListId` | 视频管理页在看哪个列表 | 选中 / 导入 / 删除 |
-
-- `browseIndex` 用 `keyOf(item)`（视频 = `bvid`、歌 = `歌名-歌手`）在 `browseSongs` 里找正在播的那一项，
-  找不到就 `-1`（不高亮）。直接拿 `currentIndex` 会在「在看 A、在播 B」时点亮错行。
-- 置顶（收藏 / 添加视频）会重排 `ord`：`refreshBrowseAfterEdit()` 重读后按 **bvid**
-  把 `currentIndex` 修正回正在播的那条，并重建随机表与预热槽位。
+- 列表变动后，`reloadCurrentPlaylistSongs()` 按歌曲 ID、BV 或本地标识重新定位、更新续播位置和随机顺序。
 - 空库：**不弹管理器**，只 `notify` 一行（点它才打开管理器）。
 
 ### OV 下的播放控制
 
-- `next()` / `prev()` 结构不变，仍然环绕；只是文案变成「上一个视频 / 下一个视频」，
-  且控制栏的「视频列表」按钮隐藏。
-- **预热降级**：只提前解析地址，不建隐藏 MSE 会话拉流（`maybeWarm()` 里 OV 直接 return）。
-- **失效刹车**：连续 `OV_MAX_AUTO_SKIP = 5` 条取不到地址就停止自动跳过并提示，
-  计数在 `onVideoPlaying` 归零。理由是每条失效会触发两次解析，整片失效必踩 412。
+- OV 显示「播放队列」，隐藏「切换版本」。上一条、下一条直接按视频播放。
+- OV 仅在首次取址明确返回 `UNAVAILABLE` 时有限跳过。连续尝试上限为 `min(OV_MAX_AUTO_SKIP, 队列长度)`，最多 5 条。`onVideoPlaying` 清零计数。媒体加载故障由 `videoError` 尝试恢复，失败则暂停。
+- 混流取址失败时直接提示并提供重试。片尾遇到前台请求时只登记一次等待，完成后核对列表、条目、模式、暂停和片尾状态再推进。
 
 ### 续播
 
@@ -2842,24 +2710,16 @@ openManager = 打开该页管理器          // 不碰工作区，不换播放�
        ↑ 视频条目到这一步就够了：bvid 在条目里，直接解析地址即可
 ```
 
-`system.saveProgress()` 是**唯一的写入口**（视频列表和歌单共用一条 IPC
-`playback:progress`）：一行 UPSERT —— `playback_state` 记「谁 + 第几条」
-（**只在 `源 + 下标` 变了时才写**，一首歌全程一次）。
-秒数是另一条路：`savePosition()` → `playback:position` → 那个文本文件，每秒一次。
-
-写错表不会报错，只会「重启后回到第一条」，所以这件事收在一处，
-不能让两条来源各写各的。以前歌单走 `playlists:save` 全量覆盖
-（`DELETE FROM playlists` + 重建 221 行关系表），每 5 秒一次 —— 现在连这个也没了。
+`system.saveProgress()` 经 `playback:progress` 保存来源和下标，按来源、列表 ID、下标、条目和版本去重。失败后允许重试，迟到回包不覆盖新状态。主进程同步也会调用 `relocatePlaybackIndex` 更新位置。秒数由 `savePosition()` 经 `playback:position` 写入 `last_position`，最多每秒一次。
 
 ### 重新同步（左上角刷新 / 列表弹窗里的同步）
 
 ```
 syncVideoList(id)
-  → 记住当前在播那条的 bvid
-  → fetchBiliList 重新拉
-  → 事务内：删旧 videolist_items → 重建 → 按 bvid 重定位 playback_state.source_index
-  → 被移出列表的 videos 实体不立刻删（可能被别的列表 / 歌曲候选引用）
-
+  → fetchBiliListPage 拉首页，根据远端总数增量按需补页
+  → 事务内调用 mergeHeadInto，仅插入新的 BV，保留已有条目
+  → 当前来源匹配且有新增时，按 BV 找出排序后的实际下标
+  → 更新 playback_state.source_index，再由渲染层刷新在播队列
 ```
 
 ### 踩过的坑（都写进代码注释了）
@@ -2874,4 +2734,4 @@ syncVideoList(id)
 | 切模式时清 `activeId` | 进度写到错的表、续播回到第一条 | `activeId` 是「在播哪个来源」，不是「在看哪个工作区」；浏览位置单独用 `browseVideoListId` |
 | 拿 `currentIndex` 当列表高亮 | 在看 A、在播 B 时点亮错的那一行 | 两边的下标含义不同，必须按 `keyOf()`（`bvid` / `歌名-歌手`）在 `browseSongs` 里查 |
 | 收藏 / 添加视频后不重定位 `currentIndex` | 点「下一个视频」跳到意料之外的一条 | 置顶会把 `ord` 归零、其余 +1，下标全体漂移 → 按 bvid 修正 |
-| 失效条目无条件 `next()` | 整片失效时连环跳几十条，触发 412 | 每条失效要两次解析请求，必须加「连续 5 条就停」的刹车 |
+| 连续视频加载失败 | 盲目推进会产生大量请求 | `onEngineError` 只对明确失效的 OV 有限推进，其他故障保留原因和操作入口 |

@@ -16,6 +16,7 @@
 import type { AppSetting } from './app_setting'
 import type {
   DragOffset,
+  ResolveFailureCode,
   ParsedVideoInfo,
   RemoveListener,
   TrayMenuAction,
@@ -107,7 +108,7 @@ export interface RendererAPI {
   fillVideoDuration: (cacheKey: string, bvid: string, duration: number) => Promise<void>
   /** 某首歌上次播的视频 bvid；没有记录返回 null */
   getSelectedBvid: (cacheKey: string) => Promise<string | null>
-  /** 注意：没有 setSelectedBvid —— 写入由 resolveVideoUrl 内部完成 */
+  rememberSongVideo: (cacheKey: string, bvid: string) => Promise<void>
   resolveVideoUrl: (
     bvid: string,
     keyword?: string,
@@ -144,7 +145,7 @@ export interface RendererAPI {
     /** 这条是不是本地视频文件（渲染层据此决定失败时弹「重新定位」） */
     isLocal?: boolean
     /** 机器可读错误码（`LOCAL_MISSING` = 本地文件不存在），文案在 `error` 里 */
-    code?: 'LOCAL_MISSING' | 'AUTH_FAILED'
+    code?: ResolveFailureCode
     /** 错误细节（本地文件丢失时是原本的绝对路径） */
     detail?: string
     error?: string
@@ -304,7 +305,7 @@ export interface RendererAPI {
   /** 上报「切到哪一条」（视频列表 / 歌单共用的唯一写入口，只在切歌时调） */
   savePlaybackProgress: (progress: import('./playback').PlaybackProgress) => Promise<void>
   /** 上报「播到第几秒」（每秒一次，只写一个小文件，不进库） */
-  savePlaybackPosition: (seconds: number) => Promise<void>
+  savePlaybackPosition: (position: import('./playback').PlaybackPosition) => Promise<void>
   // #endregion
 
   // #region 本地视频文件（丢了之后怎么救）
@@ -358,6 +359,7 @@ export interface RendererAPI {
   // #region 壁纸
   wallpaperToggle: () => Promise<boolean>
   wallpaperIsEnabled: () => Promise<boolean>
+  onWallpaperAudioOnly: (cb: (enabled: boolean) => void) => RemoveListener
   onWallpaperState: (cb: (enabled: boolean) => void) => RemoveListener
   /** 壁纸模式不可用时收到原因（原生层加载失败 / 找不到桌面壁纸层等），用于给用户提示 */
   onWallpaperUnavailable: (cb: (reason: string) => void) => RemoveListener

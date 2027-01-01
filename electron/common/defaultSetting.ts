@@ -24,6 +24,8 @@ const defaultSetting = {
 
   // #region common
   'common.wallpaperMode': false,
+  'common.wallpaperPowerSave': false,
+  'common.wallpaperBatteryAudio': false,
   /**
    * 开机自动启动，默认**关**
    *

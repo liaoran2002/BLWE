@@ -595,6 +595,7 @@ export default defineComponent({
     /** 打开时重新读一遍列表并按 store 记忆选中（原来是 watch `modelValue`，那个 prop 早就不存在了） */
     visible(v: boolean) {
       if (v) void this.onOpen();
+      else this.importVisible = false;
     },
     browseId(v: string) {
       // store 换了「正在看哪个列表」（切模式 / 新建后）：跟着换，别停在旧列表上
@@ -607,7 +608,7 @@ export default defineComponent({
       this.editing = false;
       if (v) {
         // 左栏点击、打开时恢复、外部切换都从这里过一遍 ——「正在看哪个」只记一处
-        void this.ui.onVideoListBrowse(v);
+        this.ui.browseVideoListId = v;
         void this.loadItems(v);
       } else {
         this.items = [];
@@ -645,7 +646,9 @@ export default defineComponent({
        */
       const preferred = [this.browseId, this.store.activeId, this.store.lists[0]?.id || ''];
       const target = preferred.find((id) => id && this.store.lists.some((item) => item.id === id));
-      this.selectedId = target || this.store.lists[0]?.id || '';
+      const id = target || this.store.lists[0]?.id || '';
+      if (id && id === this.selectedId) await this.loadItems(id);
+      else this.selectedId = id;
     },
     /**
      * 选中一个列表（只换浏览，不动播放）
@@ -669,6 +672,7 @@ export default defineComponent({
       try {
         await this.store.loadMore(record.id);
         await this.loadItems(record.id);
+        await this.queue.refreshVideoQueue(record.id);
       } catch (err) {
         console.warn('[videolist] 加载下一页失败', err);
       } finally {
@@ -702,12 +706,13 @@ export default defineComponent({
     async loadItems(id: string): Promise<void> {
       this.loadingItems = true;
       try {
-        this.items = await this.store.items(id);
+        const items = await this.store.items(id);
+        if (this.selectedId === id) this.items = items;
       } catch (err) {
         ElMessage.error('读取条目失败：' + errMsg(err));
-        this.items = [];
+        if (this.selectedId === id) this.items = [];
       } finally {
-        this.loadingItems = false;
+        if (this.selectedId === id) this.loadingItems = false;
       }
     },
 
@@ -738,24 +743,7 @@ export default defineComponent({
       await this.store.reorderItems(record.id, bvids);
       await this.loadItems(record.id);
 
-      /**
-       * 正在播这个列表时，**队列顺序和播放位置都要跟着改**
-       *
-       * 否则「下一个视频」还会按旧顺序跳（下标已经指到别的条目上了），
-       * 重启续播也会指错一条。
-       */
-      if (this.isPlayingList(record.id)) {
-        const currentBvid = this.queue.songs[this.queue.currentIndex]?.bvid ?? '';
-        const index = currentBvid
-          ? this.items.findIndex((item) => item.bvid === currentBvid)
-          : -1;
-        this.queue.songs = [...this.items];
-        if (index >= 0) {
-          this.queue.currentIndex = index;
-          await api.savePlaybackProgress({ kind: 'ov', id: record.id, index });
-        }
-      }
-      await this.ui.loadBrowseList();
+      await this.queue.refreshVideoQueue(record.id);
     },
     // #endregion
 
@@ -769,12 +757,10 @@ export default defineComponent({
       /** 只有它正是当前播放源时才有「上次那条」；别的列表一律从第一条开始 */
       const playback = await api.getPlaybackSource();
       const index = playback.kind === 'ov' && playback.id === item.id ? playback.index : 0;
-      void this.ui.onVideoListBrowse(item.id);
       void this.queue.onVideoListPlay(item.id, index);
       this.visible = false;
     },
     playAt(item: VideoListRecord, index: number): void {
-      void this.ui.onVideoListBrowse(item.id);
       void this.queue.onVideoListPlay(item.id, index);
       this.visible = false;
     },
@@ -831,7 +817,7 @@ export default defineComponent({
           ElMessage.warning('这个文件还有另一条记录（之前从新位置拖进来过），不影响播放');
         }
         await this.loadItems(record.id);
-        void this.ui.refreshBrowseAfterEdit();
+        await this.queue.refreshVideoQueue(record.id);
       } catch (err) {
         ElMessage.error('重新定位失败：' + errMsg(err));
       }
@@ -873,7 +859,7 @@ export default defineComponent({
       const id = this.importTarget.id;
       if (!id) return;
       await this.loadItems(id);
-      void this.ui.refreshBrowseAfterEdit();
+      await this.queue.refreshVideoQueue(id);
     },
     /**
      * 平台列表 → 本地列表
@@ -888,7 +874,7 @@ export default defineComponent({
         if (this.ui.browseVideoListId === record.id) this.ui.browseVideoListId = result.id;
         ElMessage.success(`《${result.name}》已转成本地列表，现在可以改名和增删条目了`);
         await this.loadItems(result.id);
-        void this.ui.refreshBrowseAfterEdit();
+        await this.queue.refreshVideoQueue(result.id);
       } catch (err) {
         ElMessage.error('转换失败：' + errMsg(err));
       }
@@ -898,7 +884,7 @@ export default defineComponent({
       try {
         await this.store.setFavorite(record.id, item.bvid, !item.favorites);
         await this.loadItems(record.id);
-        void this.ui.refreshBrowseAfterEdit();
+        await this.queue.refreshVideoQueue(record.id);
       } catch (err) {
         ElMessage.error('收藏失败：' + errMsg(err));
       }
@@ -920,7 +906,7 @@ export default defineComponent({
           ElMessage.warning('这一条已经不在列表里了');
         }
         await this.loadItems(record.id);
-        void this.ui.refreshBrowseAfterEdit();
+        await this.queue.refreshVideoQueue(record.id);
       } catch (err) {
         ElMessage.error('移除失败：' + errMsg(err));
       }
@@ -981,7 +967,7 @@ export default defineComponent({
         ElMessage.success('已保存');
         this.editing = false;
         await this.loadItems(record.id);
-        void this.ui.refreshBrowseAfterEdit();
+        await this.queue.refreshVideoQueue(record.id);
       } catch (err) {
         ElMessage.error('保存失败：' + errMsg(err));
       } finally {
@@ -1059,7 +1045,6 @@ export default defineComponent({
           const record = await this.store.createLocal(name || undefined);
           this.creating = false;
           this.selectList(record.id);
-          void this.ui.refreshBrowseAfterEdit();
           ElMessage.success(`已创建《${record.name}》，点「添加视频」往里加条目`);
         } catch (err) {
           ElMessage.error('创建失败：' + errMsg(err));
@@ -1123,7 +1108,7 @@ export default defineComponent({
         this.selectList(record.id);
         // 重复导入同一个列表时 selectedId 没变，watch 不会触发 —— 手动刷一次条目
         await this.loadItems(record.id);
-        void this.ui.refreshBrowseAfterEdit();
+        await this.queue.refreshVideoQueue(record.id);
       } catch (err) {
         ElMessage.error('导入失败：' + errMsg(err));
       } finally {
@@ -1148,7 +1133,6 @@ export default defineComponent({
         // 正在播的就是这个列表 → 队列里的条目可能变了（增删都算）。
         // `reloadCurrentPlaylistSongs` 只换 songs 数组、保持当前播放，不会打断。
         if (this.store.activeId === item.id) void this.queue.reloadCurrentPlaylistSongs();
-        void this.ui.refreshBrowseAfterEdit();
       } catch (err) {
         ElMessage.error('同步失败：' + errMsg(err));
       }
@@ -1174,7 +1158,6 @@ export default defineComponent({
         if (results.some((r) => r.ok && r.id === this.store.activeId)) {
           void this.queue.reloadCurrentPlaylistSongs();
         }
-        void this.ui.refreshBrowseAfterEdit();
       } catch (err) {
         ElMessage.error('同步失败：' + errMsg(err));
       }
@@ -1190,7 +1173,6 @@ export default defineComponent({
         const next = this.store.lists[0]?.id ?? '';
         this.selectList(next);
       }
-      void this.ui.refreshBrowseAfterEdit();
     },
     // #endregion
   },

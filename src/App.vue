@@ -6,7 +6,7 @@
     App 只负责「摆位置」、把 <video> 交给引擎、以及把 13 个媒体事件转给 playback store。
     加一个组件就是加一行标签。
   -->
-  <div id="app">
+  <div id="app" :class="{ 'wallpaper-mode': playback.windowStore.wallpaperEnabled }">
     <AppTitlebar />
 
     <!-- src 不绑在模板上：durl 直接用 URL，dash 需要挂 MediaSource，
@@ -30,6 +30,7 @@
     ></video>
 
     <BufferOverlay />
+    <PlaybackPauseDialog />
     <SongVideoListDialog />
     <AddVideoDialog />
     <VideoControls />
@@ -51,6 +52,7 @@
 <script lang="ts">
 import { defineComponent, onBeforeUnmount, onMounted } from 'vue';
 import AppTitlebar from './components/AppTitlebar.vue';
+import PlaybackPauseDialog from './components/PlaybackPauseDialog.vue';
 import BufferOverlay from './components/BufferOverlay.vue';
 import CornerButtons from './components/CornerButtons.vue';
 import VideoControls from './components/VideoControls.vue';
@@ -64,7 +66,6 @@ import SleepTimerPanel from './components/SleepTimerPanel.vue';
 import DropOverlay from './components/DropOverlay.vue';
 import { usePlaybackStore } from './stores/playback';
 import { boot } from './stores/bootstrap';
-import type { VideoElement } from './types/app';
 
 /**
  * App —— 只剩装配
@@ -98,6 +99,7 @@ export default defineComponent({
   components: {
     AppTitlebar,
     BufferOverlay,
+    PlaybackPauseDialog,
     CornerButtons,
     VideoControls,
     SongVideoListDialog,
@@ -119,7 +121,7 @@ export default defineComponent({
        * `bootstrap()` 里第一件事是 `init()`，它会读上一首的续播位置并写进
        * `<video>`；元素不在就等于白跑一次。顺序不能反。
        */
-      boot.attachVideo(document.getElementById('biliVideo') as unknown as VideoElement | null);
+      boot.attachVideo(document.querySelector<HTMLVideoElement>('#biliVideo'));
       boot.bootstrap();
     });
 

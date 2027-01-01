@@ -37,6 +37,9 @@ export interface PlaybackSource {
    * 「当前播放位置」，换列表就该被下一次播放覆盖，没必要按列表各存一份。
    */
   seconds: number
+  /** 只有秒数能关联到当前条目时才返回。挂源时还需复核实际 BV。 */
+  itemId?: string
+  bvid?: string
 }
 
 /**
@@ -50,4 +53,12 @@ export interface PlaybackProgress {
   id: string
   /** 播到第几条（下标） */
   index: number
+  /** OV 用 BV 或本地标识，MV 用 songId。重排只改变 index。 */
+  itemId: string
+  /** MV 等首帧确认版本前传空串。 */
+  bvid: string
+}
+
+export interface PlaybackPosition extends Omit<PlaybackProgress, 'index'> {
+  seconds: number
 }

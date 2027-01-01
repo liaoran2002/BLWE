@@ -133,10 +133,10 @@ export const sleepActions: ThisType<SleepContext> = {
        * 不用 `next()` / `changeSong` —— 定时暂停的语义就是「停下来」，
        * 不是「换下一首」。暂停后用户回来点播放就能接着听。
        */
-      stop: () => {
-        this.playbackStore.videoEl()?.pause();
-        this.playbackStore.paused = true;
-        ElMessage.success('定时暂停：已停止播放');
+      stop: (atB) => {
+        // 已因其他故障停播时保留原始原因和对应的恢复入口。
+        if (this.playbackStore.interruption) return;
+        this.playbackStore.pauseWithReason(atB ? 'AB_END' : 'TIMER');
       },
       /** 「关闭程序」：走 `win:quit`（不是 `winClose`，那个会被"关闭到托盘"拦下） */
       quit: () => {
@@ -156,7 +156,8 @@ export const sleepActions: ThisType<SleepContext> = {
       readVideo: () => {
         const el = this.playbackStore.videoEl();
         if (!el) return null;
-        return { currentTime: el.currentTime, paused: el.paused };
+        return { currentTime: el.currentTime, paused: el.paused && !el.ended,
+          inAb: this.playbackStore.abEnabled };
       },
     });
     this._sleepUnsub = this._sleepTimer.subscribe((state) => {

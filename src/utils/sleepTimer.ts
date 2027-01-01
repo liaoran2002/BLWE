@@ -1,37 +1,15 @@
 /**
  * 定时暂停 / 定时关闭
  *
- * ## 一句话
- *
- * 用户设一个时长（时 + 分），到点后**停止播放**；勾了「关闭程序」就**退出应用**。
- * 勾了「视频播放完毕后停止播放」时，不在倒计时归零那一刻就动手，而是等**某个视频
- * 播到第 1-3 秒**（`currentTime` 落在 `(1, 3)`）再执行 —— 这样不会把人正听着的一首
- * 从中间掐断。
- *
- * ## 为什么这段逻辑放在渲染层
- *
- * 三个执行条件里有两个是**只有渲染层才知道的**：
- *  - 「视频播到第 1-3 秒」→ 要读 `<video>.currentTime`
- *  - 「暂停时冻结倒计时」→ 要读 `paused`
- *
- * 主进程完全看不到这些。所以计时器在这里跑，只有「退出应用」那一步走 IPC。
- *
- * ## 三个选项是**叠加**的，不是互斥
- *
- * | pauseCountdown | waitVideoEnd | closeApp | 行为 |
- * | :---: | :---: | :---: | :--- |
- * | ☐ | ☐ | ☐ | 到点**立刻**停止播放 |
- * | ☐ | ☑ | ☐ | 到点后等视频播到 1-3 秒 → 停止播放 |
- * | ☐ | ☐ | ☑ | 到点**立刻**关闭程序 |
- * | ☐ | ☑ | ☑ | 到点后等视频播到 1-3 秒 → 关闭程序 |
- * | ☑ | 任意 | 任意 | 暂停时倒计时**冻结**（另外两条照旧） |
+ * 到点后立即执行，或等到自然片尾 / 当前 A/B 区间的 B 点。
+ * 非区间循环仍保留开头 3 秒的兜底判断。暂停时可选择冻结倒计时。
  */
 
 /** 三个复选框的状态 */
 export interface SleepTimerOptions {
   /** 视频暂停时倒计时也暂停 */
   pauseCountdown: boolean
-  /** 等视频播完（播到下一首的 1-3 秒）再执行，否则到点立刻执行 */
+  /** 等屏幕上的视频播完或 A/B 循环到 B 点再执行，否则到点立刻执行 */
   waitVideoEnd: boolean
   /** 执行动作是「关闭程序」（否则只是「停止播放」） */
   closeApp: boolean
@@ -47,7 +25,7 @@ export interface SleepTimerState {
   /** 剩余毫秒（归零后为 0） */
   remainMs: number
   /**
-   * 倒计时已归零、**正在等「视频播到 0-3 秒」**
+   * 倒计时已归零，正在等视频播完或区间结束
    *
    * 界面据此显示「计时已结束，等待视频播完…」并把按钮标红（`00:00`）。
    */
@@ -67,7 +45,7 @@ export type SleepTimerListener = (state: SleepTimerState) => void
  */
 export interface SleepTimerHandlers {
   /** 停止播放（调用方实现：`video.pause()` + 更新界面状态） */
-  stop: () => void
+  stop: (atB: boolean) => void
   /** 关闭程序（调用方实现：`electronApi.winQuit()`） */
   quit: () => void
   /**
@@ -85,7 +63,7 @@ export interface SleepTimerHandlers {
    * 返回 `null` 表示「现在没有视频元素」（比如还在搜索），
    * 那时**不判定**「播到 1-3 秒」，也不冻结倒计时（当作在播）。
    */
-  readVideo: () => { currentTime: number; paused: boolean } | null
+  readVideo: () => { currentTime: number; paused: boolean; inAb?: boolean } | null
 }
 
 /** 1 秒一跳：倒计时的粒度就是秒，再细没意义 */
@@ -263,30 +241,14 @@ export class SleepTimer {
   private tick(): void {
     const video = this.handlers.readVideo()
 
-    /**
-     * ① 已经归零、在等「播到 0-3 秒」→ 只看这一条
-     *
-     * ## ⚠️ 必须给「视频停着不走」留一条出路（踩过）
-     *
-     * 等待的实现是「每秒看一次 `currentTime` 是否落在 0-3 秒窗口」。
-     * 而视频**暂停**时 `currentTime` 永远不动 —— 于是这个等待**永远不会结束**：
-     * 面板一直显示「计时已结束，等待视频播放完毕…」，除了点「取消定时」
-     * 没有任何出路，用户会以为定时器坏了。
-     *
-     * 什么时候会这样：勾了「视频播放完毕后停止播放」但**没勾**「暂停时暂停倒计时」，
-     * 到点那一刻视频正好是暂停的（用户手动暂停、或元素被 `pause()` 停在中段）。
-     *
-     * 判断「等不下去了」用 `paused`（而不是「这一秒没动」）：暂停是明确的用户意图，
-     * 而后者可能只是缓冲 / 卡顿，等一会儿会自己恢复。
-     *
-     * 没有视频元素时同理 —— 没有任何东西会「播完」，再等就是死等。
-     */
+    // 归零后由 onBoundary 接收片尾或 B 点。普通播放也保留开头 3 秒的判断。
+    // 暂停或没有媒体元素时位置不会推进，直接执行。
     if (this.pending) {
       if (!video || video.paused) {
         this.fire()
         return
       }
-      if (inFireWindow(video.currentTime)) {
+      if (!video.inAb && inFireWindow(video.currentTime)) {
         this.fire()
       }
       return
@@ -349,7 +311,7 @@ export class SleepTimer {
        * 不然要白等最多 1 秒。
        */
       this.pending = true
-      if (video && inFireWindow(video.currentTime)) {
+      if (!video || video.paused || (!video.inAb && inFireWindow(video.currentTime))) {
         this.fire()
         return
       }
@@ -361,8 +323,14 @@ export class SleepTimer {
     this.fire()
   }
 
-  /** 执行动作 */
-  private fire(): void {
+  /** 在循环回跳之前消费定时任务，即使刚好跨过截止时间也只执行一次。 */
+  onBoundary(atB = false): boolean {
+    if (!this.pending && (this.deadlineAt === null || Date.now() < this.deadlineAt)) return false
+    this.fire(atB)
+    return true
+  }
+
+  private fire(atB = false): void {
     this.pending = false
     this.deadlineAt = null
     this.frozenRemainMs = null
@@ -371,7 +339,7 @@ export class SleepTimer {
     /** 先通知「执行了」（调用方关弹窗），再真正执行动作 */
     this.handlers.fired()
     if (this.action === 'quit') this.handlers.quit()
-    else this.handlers.stop()
+    else this.handlers.stop(atB)
   }
 
   // #endregion
